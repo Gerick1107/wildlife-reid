@@ -19,7 +19,7 @@ keypoints), or predict `new_individual`. Metric: MAP@5.
 ## How to run
 
 **On Kaggle (recommended):** open the competition, go to **Code > New Notebook**, use **File > Import Notebook** to
-upload `wildlife_reid.ipynb`, check that the competition data is attached under *Input*, then click **Run All**. It takes about 10–15
+upload `wildlife_reid.ipynb`, check that the competition data is attached under *Input*, then click **Run All**. It takes about 15–25
 minutes on CPU, and the CSVs appear under *Output*.
 
 **Locally:** put the competition files in a folder (keep `sift_features_train.npz` and `sift_features_test.npz`, which
@@ -31,21 +31,24 @@ Requires numpy, pandas, scikit-learn, scipy, opencv-python and joblib.
 
 | Version | Method | Validation MAP@5 (test-weighted) |
 |---|---|---|
-| v1 | Cosine kNN on L2-normalised descriptors; identity score = best image; one `new_individual` threshold per species | 0.782 |
-| v2 | Power-norm + centering blended with shrinkage-LDA projection; query expansion over similar test images; identity score + centroid; re-ranker (gradient boosting + logistic regression) for candidates and for "new"; EM prior correction | 0.838 |
-| v3 | v2 + SIFT matching (RootSIFT, ratio test, RANSAC) as re-ranker features, then neighbour propagation between test images | 0.858 |
+| v1 | Cosine kNN on L2-normalised descriptors; identity score = best image; one `new_individual` threshold per species | 0.768 |
+| v2 | Power-norm + centering blended with shrinkage-LDA projection; query expansion over similar test images; identity score + centroid; side-aware features and opposite-flank candidates; re-ranker (gradient boosting + logistic regression) for candidates and for "new"; EM prior correction | 0.831 |
+| v3 | v2 + SIFT matching (RootSIFT, ratio test, RANSAC) as re-ranker features; second stage with neighbour propagation and clustering of test images by a learned same-animal pair model | 0.853 |
 
 ## Validation design (important)
 
 A random image hold-out gave about 0.85 for the baseline, but a near-identical submission scored 0.75 on Kaggle. Holding
 out whole "encounters" (a seed image plus its nearest images of the same animal) for known identities, and whole
 identities as new, reproduced the real leaderboard scores of three earlier submissions (0.75 / 0.78 / 0.66) within about 0.02.
-All tuning uses this split.
+The split was then refined so that three statistics match the test set: the share of queries with a near-duplicate
+(similarity > 0.8 / 0.9) among the other queries, and with a near-duplicate in the gallery. Only part of each held-out
+encounter becomes queries (`qkeep`). Validation scores in the table above use this final split. They are lower than earlier
+numbers because the split is harder and closer to the leaderboard.
 
 ## Rules compliance
 
 Only the provided features are used; the image folders are never opened. Only methods on the allowed list are used: PCA, LDA,
-kNN retrieval, logistic regression, gradient boosting (scikit-learn HistGradientBoosting), SIFT matching with ratio test and RANSAC, and kNN graph propagation. No pre-trained
+kNN retrieval, logistic regression, gradient boosting (scikit-learn HistGradientBoosting), hierarchical clustering, SIFT matching with ratio test and RANSAC, and kNN graph propagation. No pre-trained
 models, no deep-learning frameworks, no external data.
 
 ## Submission log
@@ -59,7 +62,8 @@ the three models inside the final notebook.
 | `sub-02` | 2026-11 | Teammate: raw cosine kNN + threshold | `previous_submissions/sub-02/` | 0.78 |
 | `sub-03` | 2026-11 | Teammate: PCA-whitened attempt (score dropped, see error analysis) | `previous_submissions/sub-03/` | 0.66 |
 | `sub-04` | 2026-11-22 | Notebook model v3 (global + LDA + logistic re-ranker + SIFT + neighbour propagation) | `submissions/kaggle_history/sub-04_LB0.81924.csv` | 0.81924 |
-| `sub-05` | 2026-11-22 | v3 + query expansion over test images, LDA blend 0.7, gradient boosting + logistic re-ranker, 6 validation splits | `submissions/kaggle_history/sub-05.csv` | (fill in) |
+| `sub-05` | 2026-11-22 | v3 + query expansion over test images, LDA blend 0.7, gradient boosting + logistic re-ranker, 6 validation splits | `submissions/kaggle_history/sub-05.csv` | 0.83468 |
+| `sub-06` | 2026-11-22 | Validation re-calibrated to test near-duplicate statistics; side-aware features and opposite-flank candidates; same-animal pair model + clustering of test images | `submissions/kaggle_history/sub-06.csv` | 0.83902 |
 
 Lessons from sub-01 to sub-03: a random image hold-out overestimated the leaderboard score by about 0.10, and PCA whitening hurt.
 This led to the validation design described above.

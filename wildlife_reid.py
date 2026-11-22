@@ -27,19 +27,23 @@ from sklearn.ensemble import HistGradientBoostingClassifier
 warnings.filterwarnings('ignore')
 
 SEED = 42
-VAL_SEEDS = [0, 1, 2, 3, 4, 5]    # random validation splits (more = more training data for the re-ranker)
+VAL_SEEDS = list(range(8))       # random validation splits (more = more training data for the re-ranker)
 # Validation split settings: fraction of identities held out as "new", fraction of a known identity's images held out,
 # cap on images per identity, and `mix` = share of known identities whose held-out images form one "encounter"
 # (a seed image plus its nearest images of the same animal) instead of random images. mix=1 reproduced the friends'
 # real leaderboard scores (0.75 / 0.66) best, i.e. test photos of known animals come from different sightings.
+# `qkeep` = share of a held-out sighting / new animal that becomes queries (the rest is dropped), so that the query set has
+# as few near-duplicate siblings as the real test set. Both settings were chosen so that three statistics match the
+# test set: share of queries with another query above 0.8 / 0.9 similarity, and with a gallery image above 0.8.
 SPLIT_CFG = {
-    'hyena':   dict(new_frac=0.20, qfrac=0.30, cap=None, mix=1.0),
-    'leopard': dict(new_frac=0.25, qfrac=0.30, cap=20, mix=1.0),
+    'hyena':   dict(new_frac=0.20, qfrac=0.30, cap=None, mix=1.0, qkeep=0.55),
+    'leopard': dict(new_frac=0.25, qfrac=0.30, cap=20, mix=0.8, qkeep=0.55),
 }
 LDA_BLEND = 0.7      # weight of the LDA similarity in the blended similarity
 PCA_DIM = 384        # PCA dimension before LDA
 CENTROID_W = 0.15    # weight of identity-centroid similarity
-KC = 8               # candidate identities per query passed to the re-ranker
+KC = 8               # candidate identities per query passed to the re-ranker (by similarity)
+KX = 4               # extra candidates from the side-normalised opposite-flank ranking
 QE_TAU, QE_W = 0.4, 0.5   # query expansion: average each query with its similar (> QE_TAU) query images
 HGB_W = 0.7          # re-ranker = HGB_W * gradient boosting + (1 - HGB_W) * logistic regression
 USE_SIFT = True      # v3; set False to skip SIFT (v3 is then not produced)
@@ -157,6 +161,10 @@ def id_layout(yg):
     col[order] = np.repeat(np.arange(len(starts)), np.diff(np.r_[starts, len(yg)]))
     return order, starts, ys[starts], col
 
+SIDE = {'left': 1, 'frontleft': 1, 'backleft': 1, 'right': -1, 'frontright': -1, 'backright': -1}
+def side_of(v):
+    return np.array([SIDE.get(x, 0) for x in v], np.int8)
+
 def embed(Xg, yg, Xq):
     pg, pq = pw(Xg), pw(Xq); mu = pg.mean(0)
     cg, cq = l2n(pg - mu), l2n(pq - mu)
@@ -182,9 +190,35 @@ def retrieve(gal, Xg, qry, Xq, sift=False):
     Scen = Q @ l2n(C).T
     Ssv = np.where(vq[:, None] == vg[None, :], S, -1.0)
     Smax_sv = np.maximum.reduceat(Ssv[:, order], starts, axis=1)
+    # side awareness: a flank pattern can only be compared with the same flank, so similarity to an animal photographed
+    # only from the other side is naturally lower. Give the re-ranker side coverage and side-normalised similarities.
+    sq, sg = side_of(vq), side_of(vg)
+    same = ((sq[:, None] == sg[None, :]) & (sq[:, None] != 0)) | ((vq[:, None] == vg[None, :]) & (sq[:, None] == 0) & (vq[:, None] != 'unknown'))
+    opp = (sq[:, None] * sg[None, :]) == -1
+    n_same = np.add.reduceat(same[:, order].astype(np.float32), starts, axis=1)
+    Smax_same = np.maximum.reduceat(np.where(same, S, -1.0)[:, order], starts, axis=1)
+    Smax_opp = np.maximum.reduceat(np.where(opp, S, -1.0)[:, order], starts, axis=1)
+    def zrow(Sm, mask):     # z-score of an identity's best similarity among the query's similarities in that side group
+        cnt = mask.sum(1, keepdims=True) + 1e-6; mu = (S * mask).sum(1, keepdims=True) / cnt
+        sd = np.sqrt(((S - mu) ** 2 * mask).sum(1, keepdims=True) / cnt) + 1e-6
+        return np.where(Sm > -1, (Sm - mu) / sd, -5.0)
+    Z_same, Z_opp = zrow(Smax_same, same), zrow(Smax_opp, opp)
     nimg = np.bincount(col, minlength=len(names))
     Sid = (Smax + CENTROID_W * Scen) / (1 + CENTROID_W)
+    # candidates: the KC best identities by similarity, plus up to KX more from the side-normalised opposite-flank ranking
+    # (an animal photographed only from the other side is otherwise crowded out by same-side photos of other animals)
     top = np.argsort(-Sid, 1)[:, :KC]
+    order_opp = np.argsort(-Z_opp, 1)
+    extra = np.zeros((len(Q), KX), int)
+    for i in range(len(Q)):
+        have = set(top[i]); add = []
+        for c in order_opp[i]:
+            if c not in have: add.append(c)
+            if len(add) == KX: break
+        extra[i] = add
+    from_opp = np.c_[np.zeros_like(top), np.ones_like(extra)].astype(np.float32)
+    top = np.c_[top, extra]
+    rank_opp = np.argsort(order_opp, 1)
     sc = np.take_along_axis(Sid, top, 1)
     tk = lambda A: np.take_along_axis(A, top, 1)
     qq = np.sort(Sqq, 1)[:, ::-1][:, :3]
@@ -192,7 +226,9 @@ def retrieve(gal, Xg, qry, Xq, sift=False):
     side = np.isin(vq, ['left', 'right']).astype(np.float32)
     qf = [s1, s1 - sc[:, 1], sc[:, 1] - sc[:, 2], qq[:, 0], qq[:, 0] - s1, qq[:, 1], qq[:, 2], tk(Smax)[:, 0], side]
     cf = [sc, s1[:, None] - sc, tk(Smax), tk(Scen), tk(Smax_sv), np.log1p(nimg[top]),
-          np.broadcast_to(np.arange(KC), top.shape).astype(np.float32), np.c_[sc[:, :-1] - sc[:, 1:], np.zeros(len(sc))]]
+          np.broadcast_to(np.arange(top.shape[1]), top.shape).astype(np.float32), np.c_[sc[:, :-1] - sc[:, 1:], np.zeros(len(sc))]]
+    side_cf = [from_opp, np.minimum(tk(rank_opp), 50).astype(np.float32), np.log1p(tk(n_same)), tk(Smax_same), tk(Smax_opp), tk(Z_same), tk(Z_opp), np.broadcast_to((sq != 0)[:, None], top.shape).astype(np.float32), np.broadcast_to(np.isin(vq, ['front', 'back'])[:, None], top.shape).astype(np.float32)]
+    qf += [(tk(n_same) > 0).mean(1), tk(Z_same).max(1), tk(Z_opp).max(1), tk(Z_same)[:, 0], tk(Z_opp)[:, 0], (tk(n_same)[:, 0] > 0).astype(np.float32)]
     if sift:
         # closest SIFT_IMGS_PER_ID gallery images of each candidate identity
         gid = gal['id'].to_numpy(object); qid = qry['id'].to_numpy(object)
@@ -218,6 +254,7 @@ def retrieve(gal, Xg, qry, Xq, sift=False):
         others = np.where(li == srt[:, :1], srt[:, 1:2], srt[:, :1])
         cf += [li, lg_, li - others]
         qf += [li[:, 0], srt[:, 0], srt[:, 0] - srt[:, 1], lg_.max(1)]
+    cf += side_cf
     return dict(names=np.asarray(names, object), top=top, sc=sc, Q=Q,
                 qf=np.column_stack(qf).astype(np.float32), cf=np.stack(cf, -1).astype(np.float32))
 
@@ -234,7 +271,7 @@ def map5(pred, y):
     hit = pred == np.asarray(y, object)[:, None]
     return float(np.where(hit.any(1), 1.0 / (hit.argmax(1) + 1), 0.0).mean())
 
-def make_split(df, X, seed, new_frac, qfrac, cap, mix):
+def make_split(df, X, seed, new_frac, qfrac, cap, mix, qkeep=1.0):
     rng = np.random.default_rng(seed)
     uid = df['identity'].unique()
     new = set(rng.choice(uid, int(round(new_frac * len(uid))), replace=False))
@@ -243,6 +280,7 @@ def make_split(df, X, seed, new_frac, qfrac, cap, mix):
         idx = rng.permutation(idx)
         if ident in new:
             k = len(idx) if cap is None else min(len(idx), cap)
+            k = max(1, int(round(qkeep * k)))
             isq[idx[:k]] = True; drop[idx[k:]] = True
         elif len(idx) >= 2:
             n = min(len(idx) - 1, max(1, int(round(qfrac * len(idx)))))
@@ -251,7 +289,9 @@ def make_split(df, X, seed, new_frac, qfrac, cap, mix):
                 V = l2n(X[idx]); take = idx[np.argsort(-(V @ V[0]))[:n]]
             else:
                 take = idx[:n]
-            isq[take] = True
+            keep = max(1, int(round(qkeep * len(take))))   # only part of a held-out sighting becomes queries, the rest is dropped
+            take = rng.permutation(take)
+            isq[take[:keep]] = True; drop[take[keep:]] = True
     return isq, drop, new
 
 # %% [markdown]
@@ -353,36 +393,123 @@ def add_neighbour_feats(R, p_id, p_new):
     qf2 = np.c_[logit(p_new), pn.max(1), pn.sum(1) / (ws.sum(1) + 1e-6), ws[:, 0]]
     return dict(R, qf=np.c_[R['qf'], qf2].astype(np.float32), cf=np.concatenate([R['cf'], cf2], -1).astype(np.float32))
 
-def stage1_oof(Rs, Ys, keys):
-    """Stage-1 predictions for each split from a model trained on the other given splits, then neighbour features."""
+# ---- v3 stage 2b: cluster the query images into "same animal" groups ----
+# A pairwise model (gradient boosting) predicts whether two query images show the same animal, from their similarity,
+# mutual rank, agreement of their stage-1 predictions, viewpoints and SIFT matches between the two images.
+# Average-linkage clustering on these probabilities gives groups; group-level evidence becomes extra features.
+PAIR_M = 15        # nearest query neighbours per query considered as candidate pairs
+CLU_THR = 0.3      # merge clusters while average same-animal probability > CLU_THR
+from scipy.cluster.hierarchy import linkage, fcluster
+from scipy.spatial.distance import squareform
+
+def full_matrix(R, vals):
+    M_ = np.zeros((len(R['top']), len(R['names'])), np.float32); np.put_along_axis(M_, R['top'], vals, 1); return M_
+
+def pair_feats(R, p_id, p_new, qry, sift=False):
+    Q = R['Q']; n = len(Q); Sq = Q @ Q.T; np.fill_diagonal(Sq, -9)
+    nb = np.argsort(-Sq, 1)[:, :PAIR_M]; i = np.repeat(np.arange(n), PAIR_M); j = nb.ravel()
+    rank = np.full((n, n), 99, np.int16); rank[i, j] = np.tile(np.arange(PAIR_M), n)
+    P = full_matrix(R, p_id); Pa = np.c_[P, p_new[:, None]]; Pn = Pa / (np.linalg.norm(Pa, axis=1, keepdims=True) + 1e-9)
+    t1 = R['names'][R['top'][:, 0]]; vp = qry['viewpoint'].to_numpy(object); side = np.isin(vp, ['left', 'right'])
+    X = [Sq[i, j], rank[i, j], rank[j, i], (Pn[i] * Pn[j]).sum(1), (t1[i] == t1[j]).astype(float), np.minimum(P[i], P[j]).max(1),
+         p_new[i], p_new[j], np.minimum(p_new[i], p_new[j]), (vp[i] == vp[j]).astype(float), (side[i] & side[j]).astype(float),
+         Sq[i, nb[:, 0].repeat(PAIR_M)]]
+    if sift:
+        qid = qry['id'].to_numpy(object)
+        prs = [(a, b) if a <= b else (b, a) for a, b in zip(qid[i], qid[j])]
+        Mp = np.log1p(match_pairs(prs)); X += [Mp[:, 0], Mp[:, 1]]
+    return i, j, np.column_stack(X).astype(np.float32)
+
+def pair_labels(qry, i, j):
+    g = qry['identity'].to_numpy(object); return g[i] == g[j]
+
+def fit_pair_model(datas):
+    X = np.vstack([d[2] for d in datas]); y = np.concatenate([d[3] for d in datas])
+    return HistGradientBoostingClassifier(max_iter=200, learning_rate=0.05, max_leaf_nodes=15, min_samples_leaf=50,
+                                          random_state=SEED).fit(X, y)
+
+def clusters(i, j, w, n):
+    Dm = np.ones((n, n), np.float32); Dm[i, j] = np.minimum(Dm[i, j], 1 - w); Dm = np.minimum(Dm, Dm.T); np.fill_diagonal(Dm, 0)
+    return fcluster(linkage(squareform(Dm, checks=False), 'average'), 1 - CLU_THR, 'distance')
+
+def add_cluster_feats(R, p_id, p_new, lab, inl_col):
+    P = full_matrix(R, p_id); g = pd.DataFrame(P).groupby(lab)
+    Pm, Pmax = g.transform('mean').values, g.transform('max').values
+    S1 = pd.DataFrame(full_matrix(R, R['sc'])).groupby(lab).transform('max').values
+    tk = lambda A: np.take_along_axis(A, R['top'], 1)
+    size = pd.Series(lab).map(pd.Series(lab).value_counts()).values.astype(np.float32)
+    pn, s1 = pd.Series(p_new).groupby(lab), pd.Series(R['sc'][:, 0]).groupby(lab)
+    cf = [tk(Pm), tk(Pmax), tk(S1), np.repeat(np.log(size)[:, None], R['top'].shape[1], 1)]
+    if inl_col is not None:
+        cf.append(tk(pd.DataFrame(full_matrix(R, R['cf'][:, :, inl_col])).groupby(lab).transform('max').values))
+    qf = np.c_[np.log(size), pn.transform('mean').values, pn.transform('min').values, s1.transform('max').values, s1.transform('mean').values]
+    return dict(R, cf=np.concatenate([R['cf'], np.stack(cf, -1)], -1).astype(np.float32), qf=np.c_[R['qf'], qf].astype(np.float32), lab=lab)
+
+def pool(R, p_id, p_new, alpha):
+    """Final step: blend each query's probabilities with its cluster's mean (alpha = weight on own prediction)."""
+    lab = R['lab']; P = full_matrix(R, p_id)
+    Pm = pd.DataFrame(P).groupby(lab).transform('mean').values; pm = pd.Series(p_new).groupby(lab).transform('mean').values
+    PP = alpha * P + (1 - alpha) * Pm; top = np.argsort(-PP, 1)[:, :KC + KX]
+    return dict(R, top=top), np.take_along_axis(PP, top, 1), alpha * p_new + (1 - alpha) * pm
+
+def stage2_input(R, p_id, p_new, pair_model, qry, sift, inl_col):
+    """Neighbour + cluster features for one query set, from stage-1 predictions and a trained pair model."""
+    i, j, X = pair_feats(R, p_id, p_new, qry, sift)
+    lab = clusters(i, j, pair_model.predict_proba(X)[:, 1], len(p_new))
+    return add_cluster_feats(add_neighbour_feats(R, p_id, p_new), p_id, p_new, lab, inl_col)
+
+def stage2_train_set(Rs, Ys, Qrys, PAIRS, keys, sift, inl_col):
+    """Stage-2 training inputs for each split k in keys, using stage-1 and pair models trained without k."""
     out = {}
     for k in keys:
         inner = [t for t in keys if t != k]
         mi, mn, _ = fit_models([Rs[t] for t in inner], [Ys[t] for t in inner])
-        out[k] = add_neighbour_feats(Rs[k], *predict_models(Rs[k], mi, mn))
+        pm = fit_pair_model([PAIRS[t] for t in inner])
+        out[k] = stage2_input(Rs[k], *predict_models(Rs[k], mi, mn), pm, Qrys[k], sift, inl_col)
+    return out
+
+def build_pair_data(Rs, Ys, Qrys, keys, sift):
+    """Pair features/labels per split, using leave-one-split-out stage-1 predictions."""
+    out = {}
+    for k in keys:
+        inner = [t for t in keys if t != k]
+        mi, mn, _ = fit_models([Rs[t] for t in inner], [Ys[t] for t in inner])
+        i, j, X = pair_feats(Rs[k], *predict_models(Rs[k], mi, mn), Qrys[k], sift)
+        out[k] = (i, j, X, pair_labels(Qrys[k], i, j))
     return out
 
 versions = ['v2'] + (['v3'] if USE_SIFT else [])
-VALR = {}
+VALR, PAIRS, POOL = {}, {}, {}
+POOL_ALPHAS = [1.0, 0.5, 0.25, 0.0]   # 1.0 = no pooling
+INL_COL = 8                          # index of the SIFT-inlier candidate feature (first SIFT column in retrieve)
 for ver in versions:
     for sp in ['hyena', 'leopard']:
         tt = time.time()
         Rs = {s: retrieve(VAL[(sp, s)]['gal'], VAL[(sp, s)]['Xg'], VAL[(sp, s)]['qry'], VAL[(sp, s)]['Xq'], sift=(ver == 'v3')) for s in VAL_SEEDS}
         VALR[(ver, sp)] = Rs
         Ys = {s: VAL[(sp, s)]['y'] for s in VAL_SEEDS}
-        sc = []
+        Qrys = {s: VAL[(sp, s)]['qry'] for s in VAL_SEEDS}
+        if ver == 'v3':
+            PAIRS[sp] = build_pair_data(Rs, Ys, Qrys, VAL_SEEDS, USE_SIFT)
+        sc, pooled_sc = [], {a: [] for a in POOL_ALPHAS}
         for hold in VAL_SEEDS:
             tr_s = [s for s in VAL_SEEDS if s != hold]
             mi, mn, _ = fit_models([Rs[s] for s in tr_s], [Ys[s] for s in tr_s])
             p_id, p_new = predict_models(Rs[hold], mi, mn)
             if ver == 'v3':   # stage 2 (nested: the held-out split's labels are never used for its own features)
-                aug = stage1_oof(Rs, Ys, tr_s)
+                aug = stage2_train_set(Rs, Ys, Qrys, PAIRS[sp], tr_s, USE_SIFT, INL_COL)
                 mi2, mn2, _ = fit_models([aug[s] for s in tr_s], [Ys[s] for s in tr_s])
-                Rh = add_neighbour_feats(Rs[hold], p_id, p_new)
+                Rh = stage2_input(Rs[hold], p_id, p_new, fit_pair_model([PAIRS[sp][s] for s in tr_s]), Qrys[hold], USE_SIFT, INL_COL)
                 p_id, p_new = predict_models(Rh, mi2, mn2)
+                for a in POOL_ALPHAS:
+                    pooled_sc[a].append(map5(rank_labels(*pool(Rh, p_id, p_new, a)), Ys[hold]))
                 sc.append(map5(rank_labels(Rh, p_id, p_new), Ys[hold]))
             else:
                 sc.append(map5(rank_labels(Rs[hold], p_id, p_new), Ys[hold]))
+        if ver == 'v3':
+            POOL[sp] = max(POOL_ALPHAS, key=lambda a: np.mean(pooled_sc[a]))
+            print(f'  cluster pooling: ' + ', '.join(f'alpha {a}: {np.mean(v):.4f}' for a, v in pooled_sc.items()) + f' -> alpha {POOL[sp]}')
+            sc = pooled_sc[POOL[sp]]
         results[(ver, sp)] = float(np.mean(sc))
         print(f'{ver} {sp}: val MAP@5 {np.mean(sc):.4f}  (per split {np.round(sc, 4)})  [{time.time() - tt:.0f}s]')
 
@@ -425,16 +552,20 @@ for ver in versions:
         m, mt = (train['species'] == sp).values, (test['species'] == sp).values
         Rt = retrieve(train[m].reset_index(drop=True), Xtr[m], test[mt].reset_index(drop=True), Xte[mt], sift=(ver == 'v3'))
         if ver == 'v3':
-            Rt = add_neighbour_feats(Rt, *predict_models(Rt, mi, mn))
-            aug = stage1_oof(Rs, Ys, VAL_SEEDS)
+            Qrys = {s: VAL[(sp, s)]['qry'] for s in VAL_SEEDS}
+            Rt = stage2_input(Rt, *predict_models(Rt, mi, mn), fit_pair_model([PAIRS[sp][s] for s in VAL_SEEDS]),
+                              test[mt].reset_index(drop=True), USE_SIFT, INL_COL)
+            aug = stage2_train_set(Rs, Ys, Qrys, PAIRS[sp], VAL_SEEDS, USE_SIFT, INL_COL)
             mi, mn, pv = fit_models([aug[s] for s in VAL_SEEDS], [Ys[s] for s in VAL_SEEDS])
+            print(f'  test clusters ({sp}): {len(np.unique(Rt["lab"]))} groups for {len(Rt["lab"])} images')
         _, p_raw = predict_models(Rt, mi, mn)
         pi = em_prior(p_raw, pv)
         shift = np.log(pi / (1 - pi)) - np.log(pv / (1 - pv))
         PRIORS[(ver, sp)] = (pv, pi)
         p_id, p_new = predict_models(Rt, mi, mn, prior_shift=shift)
         print(f'{ver} {sp}: new share in validation {pv:.3f}, estimated in test {pi:.3f}')
-        for i, p in zip(test['id'][mt], rank_labels(Rt, p_id, p_new)):
+        ranked = rank_labels(*pool(Rt, p_id, p_new, POOL[sp])) if ver == 'v3' else rank_labels(Rt, p_id, p_new)
+        for i, p in zip(test['id'][mt], ranked):
             rows.append((i, ' '.join(p)))
     SUBS[ver] = write_sub(rows, f'submission_{ver}.csv')
 
@@ -461,9 +592,15 @@ for sp in ['hyena', 'leopard']:
     mi, mn, _ = fit_models([Rs[s] for s in tr_s], [Ys[s] for s in tr_s])
     p_id, p_new = predict_models(Rs[hold], mi, mn); Rh = Rs[hold]
     if ver == 'v3':
-        aug = stage1_oof(Rs, Ys, tr_s); mi2, mn2, _ = fit_models([aug[s] for s in tr_s], [Ys[s] for s in tr_s])
-        Rh = add_neighbour_feats(Rs[hold], p_id, p_new); p_id, p_new = predict_models(Rh, mi2, mn2)
-    pred = rank_labels(Rh, p_id, p_new); y = Ys[hold]
+        Qrys = {s: VAL[(sp, s)]['qry'] for s in VAL_SEEDS}
+        aug = stage2_train_set(Rs, Ys, Qrys, PAIRS[sp], tr_s, USE_SIFT, INL_COL)
+        mi2, mn2, _ = fit_models([aug[s] for s in tr_s], [Ys[s] for s in tr_s])
+        Rh = stage2_input(Rs[hold], p_id, p_new, fit_pair_model([PAIRS[sp][s] for s in tr_s]), Qrys[hold], USE_SIFT, INL_COL)
+        p_id, p_new = predict_models(Rh, mi2, mn2)
+        pred = rank_labels(*pool(Rh, p_id, p_new, POOL[sp]))
+    else:
+        pred = rank_labels(Rh, p_id, p_new)
+    y = Ys[hold]
     isnew = y == 'new_individual'; first_new = pred[:, 0] == 'new_individual'
     vp = VAL[(sp, hold)]['qry']['viewpoint'].values
     print(f'--- {sp} ({ver}) ---')

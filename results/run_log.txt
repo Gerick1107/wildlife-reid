@@ -4,53 +4,56 @@ train (7163, 4) test (2791, 3) features (9954, 2152)
 species                
 hyena     1912      205
 leopard   5251      345
-SIFT loaded for 9954 images in 11 s
-hyena queries per split ~ 862 | new fraction 0.464
-leopard queries per split ~ 1187 | new fraction 0.355
-v1 hyena: threshold 0.498  val MAP@5 0.7961
-v1 leopard: threshold 0.537  val MAP@5 0.7706
-v2 hyena: val MAP@5 0.8578  (per split [0.8541 0.844  0.8687 0.8674 0.8639 0.849 ])  [11s]
-v2 leopard: val MAP@5 0.8221  (per split [0.8209 0.8317 0.8336 0.8085 0.8199 0.8176])  [19s]
-v3 hyena: val MAP@5 0.8707  (per split [0.8729 0.8547 0.877  0.8775 0.8731 0.8693])  [181s]
-v3 leopard: val MAP@5 0.8473  (per split [0.8465 0.8583 0.8611 0.8259 0.8478 0.8443])  [274s]
+SIFT loaded for 9954 images in 4 s
+hyena queries per split ~ 489 | new fraction 0.438
+leopard queries per split ~ 720 | new fraction 0.383
+v1 hyena: threshold 0.494  val MAP@5 0.7826
+v1 leopard: threshold 0.519  val MAP@5 0.7558
+v2 hyena: val MAP@5 0.8594  (per split [0.8323 0.844  0.8706 0.8923 0.8543 0.87   0.8461 0.8657])  [17s]
+v2 leopard: val MAP@5 0.8095  (per split [0.8179 0.8264 0.7995 0.801  0.8192 0.8081 0.8048 0.799 ])  [29s]
+  cluster pooling: alpha 1.0: 0.8723, alpha 0.5: 0.8717, alpha 0.25: 0.8708, alpha 0.0: 0.8704 -> alpha 1.0
+v3 hyena: val MAP@5 0.8723  (per split [0.8533 0.8518 0.8848 0.8996 0.8626 0.8883 0.8612 0.8764])  [384s]
+  cluster pooling: alpha 1.0: 0.8389, alpha 0.5: 0.8382, alpha 0.25: 0.8379, alpha 0.0: 0.8372 -> alpha 1.0
+v3 leopard: val MAP@5 0.8389  (per split [0.8485 0.8547 0.8473 0.832  0.8396 0.8344 0.8323 0.8225])  [585s]
      hyena  leopard  test-weighted
-v1  0.7961   0.7706         0.7817
-v2  0.8578   0.8221         0.8377
-v3  0.8707   0.8473         0.8575
+v1  0.7826   0.7558         0.7675
+v2  0.8594   0.8095         0.8313
+v3  0.8723   0.8389         0.8534
 wrote submission_v1.csv (2791, 2)
-v2 hyena: new share in validation 0.441, estimated in test 0.262
-v2 leopard: new share in validation 0.404, estimated in test 0.316
+v2 hyena: new share in validation 0.424, estimated in test 0.297
+v2 leopard: new share in validation 0.390, estimated in test 0.315
 wrote submission_v2.csv (2791, 2)
-v3 hyena: new share in validation 0.441, estimated in test 0.276
-v3 leopard: new share in validation 0.404, estimated in test 0.255
+  test clusters (hyena): 462 groups for 1217 images
+v3 hyena: new share in validation 0.424, estimated in test 0.318
+  test clusters (leopard): 725 groups for 1574 images
+v3 leopard: new share in validation 0.390, estimated in test 0.300
 wrote submission_v3.csv (2791, 2)
 submission.csv = v3
-total runtime 646 s
+total runtime 1331 s
 --- hyena (v3) ---
-  MAP known queries 0.8163 | MAP new queries 0.9604
-  truly new & predicted new first: 0.921 | known but predicted new first: 0.229
-  known top-1 acc 0.744 | known in top-5 0.916
+  MAP known queries 0.7897 | MAP new queries 0.9571
+  truly new & predicted new first: 0.914 | known but predicted new first: 0.269
+  known top-1 acc 0.706 | known in top-5 0.899
   MAP by viewpoint:
               mean  count
-left        0.887    339
-right       0.894    338
-frontleft   0.838     38
-frontright  0.980     25
-backleft    0.831     22
-front       0.422     20
-backright   0.791     11
-back        0.643      7
-up          0.875      4
-down        0.000      1
+left        0.875    197
+right       0.882    192
+frontleft   0.644     29
+frontright  0.944     12
+backright   0.812      8
+front       0.500      8
+backleft    1.000      7
+up          0.450      5
+back        0.667      3
 --- leopard (v3) ---
-  MAP known queries 0.7479 | MAP new queries 0.9730
-  truly new & predicted new first: 0.946 | known but predicted new first: 0.287
-  known top-1 acc 0.685 | known in top-5 0.833
+  MAP known queries 0.7599 | MAP new queries 0.9693
+  truly new & predicted new first: 0.939 | known but predicted new first: 0.261
+  known top-1 acc 0.708 | known in top-5 0.834
   MAP by viewpoint:
            mean  count
-left     0.867    472
-right    0.889    405
-back     0.798    164
-front    0.781    129
-unknown  0.605     31
-down     0.715     25
+left     0.879    279
+right    0.876    256
+back     0.781    100
+front    0.766     65
+unknown  0.583     18
+down     0.958     12

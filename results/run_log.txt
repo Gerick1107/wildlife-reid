@@ -4,53 +4,53 @@ train (7163, 4) test (2791, 3) features (9954, 2152)
 species                
 hyena     1912      205
 leopard   5251      345
-SIFT loaded for 9954 images in 4 s
-hyena queries per split ~ 890 | new fraction 0.485
-leopard queries per split ~ 1249 | new fraction 0.456
-v1 hyena: threshold 0.497  val MAP@5 0.7954
-v1 leopard: threshold 0.541  val MAP@5 0.7733
-v2 hyena: val MAP@5 0.8331  (per split [0.8318 0.8249 0.8372 0.8387])  [4s]
-v2 leopard: val MAP@5 0.8063  (per split [0.802  0.8064 0.8138 0.803 ])  [8s]
-v3 hyena: val MAP@5 0.8430  (per split [0.8501 0.8356 0.842  0.8443])  [104s]
-v3 leopard: val MAP@5 0.8307  (per split [0.8287 0.8338 0.8428 0.8177])  [172s]
+SIFT loaded for 9954 images in 11 s
+hyena queries per split ~ 862 | new fraction 0.464
+leopard queries per split ~ 1187 | new fraction 0.355
+v1 hyena: threshold 0.498  val MAP@5 0.7961
+v1 leopard: threshold 0.537  val MAP@5 0.7706
+v2 hyena: val MAP@5 0.8578  (per split [0.8541 0.844  0.8687 0.8674 0.8639 0.849 ])  [11s]
+v2 leopard: val MAP@5 0.8221  (per split [0.8209 0.8317 0.8336 0.8085 0.8199 0.8176])  [19s]
+v3 hyena: val MAP@5 0.8707  (per split [0.8729 0.8547 0.877  0.8775 0.8731 0.8693])  [181s]
+v3 leopard: val MAP@5 0.8473  (per split [0.8465 0.8583 0.8611 0.8259 0.8478 0.8443])  [274s]
      hyena  leopard  test-weighted
-v1  0.7954   0.7733         0.7829
-v2  0.8331   0.8063         0.8180
-v3  0.8430   0.8307         0.8361
+v1  0.7961   0.7706         0.7817
+v2  0.8578   0.8221         0.8377
+v3  0.8707   0.8473         0.8575
 wrote submission_v1.csv (2791, 2)
-v2 hyena: new share in validation 0.434, estimated in test 0.199
-v2 leopard: new share in validation 0.420, estimated in test 0.295
+v2 hyena: new share in validation 0.441, estimated in test 0.262
+v2 leopard: new share in validation 0.404, estimated in test 0.316
 wrote submission_v2.csv (2791, 2)
-v3 hyena: new share in validation 0.434, estimated in test 0.205
-v3 leopard: new share in validation 0.420, estimated in test 0.208
+v3 hyena: new share in validation 0.441, estimated in test 0.276
+v3 leopard: new share in validation 0.404, estimated in test 0.255
 wrote submission_v3.csv (2791, 2)
 submission.csv = v3
-total runtime 419 s
+total runtime 646 s
 --- hyena (v3) ---
-  MAP known queries 0.7812 | MAP new queries 0.9568
-  truly new & predicted new first: 0.918 | known but predicted new first: 0.258
-  known top-1 acc 0.699 | known in top-5 0.892
+  MAP known queries 0.8163 | MAP new queries 0.9604
+  truly new & predicted new first: 0.921 | known but predicted new first: 0.229
+  known top-1 acc 0.744 | known in top-5 0.916
   MAP by viewpoint:
               mean  count
-left        0.866    339
-right       0.869    338
+left        0.887    339
+right       0.894    338
 frontleft   0.838     38
 frontright  0.980     25
-backleft    0.752     22
-front       0.412     20
-backright   0.682     11
-back        0.690      7
+backleft    0.831     22
+front       0.422     20
+backright   0.791     11
+back        0.643      7
 up          0.875      4
 down        0.000      1
 --- leopard (v3) ---
-  MAP known queries 0.7162 | MAP new queries 0.9730
-  truly new & predicted new first: 0.946 | known but predicted new first: 0.340
-  known top-1 acc 0.636 | known in top-5 0.827
+  MAP known queries 0.7479 | MAP new queries 0.9730
+  truly new & predicted new first: 0.946 | known but predicted new first: 0.287
+  known top-1 acc 0.685 | known in top-5 0.833
   MAP by viewpoint:
            mean  count
-left     0.850    472
-right    0.874    405
-back     0.773    164
-front    0.759    129
-unknown  0.592     31
-down     0.703     25
+left     0.867    472
+right    0.889    405
+back     0.798    164
+front    0.781    129
+unknown  0.605     31
+down     0.715     25

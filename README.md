@@ -12,14 +12,14 @@ keypoints), or predict `new_individual`. Metric: MAP@5.
 |---|---|
 | `wildlife_reid.ipynb` | The full notebook. It builds the three model versions and writes `submission_v1.csv`, `submission_v2.csv`, `submission_v3.csv` and `submission.csv` (the best by validation). |
 | `wildlife_reid.py` | The same code as a plain script (cells separated by `# %%`). |
-| `submissions/` | CSVs produced by the final notebook (`submission_v3.csv` = Kaggle submission #4). |
+| `submissions/` | CSVs produced by the current notebook (v1, v2, v3). `kaggle_history/` keeps the exact file of every Kaggle submission. |
 | `previous_submissions/` | Kaggle submissions #1 to #3: each teammate adds their own code and CSV here from their own account. |
 | `results/` | `results.json` and the log of each run (validation scores, estimated share of new animals in test). |
 
 ## How to run
 
 **On Kaggle (recommended):** open the competition, go to **Code > New Notebook**, use **File > Import Notebook** to
-upload `wildlife_reid.ipynb`, check that the competition data is attached under *Input*, then click **Run All**. It takes about 10
+upload `wildlife_reid.ipynb`, check that the competition data is attached under *Input*, then click **Run All**. It takes about 10–15
 minutes on CPU, and the CSVs appear under *Output*.
 
 **Locally:** put the competition files in a folder (keep `sift_features_train.npz` and `sift_features_test.npz`, which
@@ -31,9 +31,9 @@ Requires numpy, pandas, scikit-learn, scipy, opencv-python and joblib.
 
 | Version | Method | Validation MAP@5 (test-weighted) |
 |---|---|---|
-| v1 | Cosine kNN on L2-normalised descriptors; identity score = best image; one `new_individual` threshold per species | see `results/` |
-| v2 | Power-norm + centering blended with shrinkage-LDA projection; identity score + centroid; logistic-regression re-ranker for candidates and for "new"; EM prior correction | see `results/` |
-| v3 | v2 + SIFT matching (RootSIFT, ratio test, RANSAC) as re-ranker features, then neighbour propagation between test images | see `results/` |
+| v1 | Cosine kNN on L2-normalised descriptors; identity score = best image; one `new_individual` threshold per species | 0.782 |
+| v2 | Power-norm + centering blended with shrinkage-LDA projection; query expansion over similar test images; identity score + centroid; re-ranker (gradient boosting + logistic regression) for candidates and for "new"; EM prior correction | 0.838 |
+| v3 | v2 + SIFT matching (RootSIFT, ratio test, RANSAC) as re-ranker features, then neighbour propagation between test images | 0.858 |
 
 ## Validation design (important)
 
@@ -45,7 +45,7 @@ All tuning uses this split.
 ## Rules compliance
 
 Only the provided features are used; the image folders are never opened. Only methods on the allowed list are used: PCA, LDA,
-kNN retrieval, logistic regression, SIFT matching with ratio test and RANSAC, and kNN graph propagation. No pre-trained
+kNN retrieval, logistic regression, gradient boosting (scikit-learn HistGradientBoosting), SIFT matching with ratio test and RANSAC, and kNN graph propagation. No pre-trained
 models, no deep-learning frameworks, no external data.
 
 ## Submission log
@@ -58,7 +58,8 @@ the three models inside the final notebook.
 | `sub-01` | 2026-11 | Teammate: earlier baseline | `previous_submissions/sub-01/` | 0.75 |
 | `sub-02` | 2026-11 | Teammate: raw cosine kNN + threshold | `previous_submissions/sub-02/` | 0.78 |
 | `sub-03` | 2026-11 | Teammate: PCA-whitened attempt (score dropped, see error analysis) | `previous_submissions/sub-03/` | 0.66 |
-| `sub-04` | 2026-11-22 | Notebook model v3 (global + LDA + re-ranker + SIFT + neighbour propagation) | `submissions/submission_v3.csv` | (fill in) |
+| `sub-04` | 2026-11-22 | Notebook model v3 (global + LDA + logistic re-ranker + SIFT + neighbour propagation) | `submissions/kaggle_history/sub-04_LB0.81924.csv` | 0.81924 |
+| `sub-05` | 2026-11-22 | v3 + query expansion over test images, LDA blend 0.7, gradient boosting + logistic re-ranker, 6 validation splits | `submissions/kaggle_history/sub-05.csv` | (fill in) |
 
 Lessons from sub-01 to sub-03: a random image hold-out overestimated the leaderboard score by about 0.10, and PCA whitening hurt.
-This led to the validation redesign below.
+This led to the validation design described above.

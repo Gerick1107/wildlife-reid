@@ -6,14 +6,14 @@
 # | Version | What it does |
 # |---|---|
 # | **v1 (baseline)** | L2-normalised MiewID descriptors, cosine nearest neighbour, identity score = best image, `new_individual` inserted by a single tuned similarity threshold per species. |
-# | **v2** | Better embedding (power-norm + centering, blended with a shrinkage-LDA projection), identity score = max image sim + centroid sim, and a **logistic-regression re-ranker**: one model scores each candidate identity, one model scores "new individual", using gallery and test-to-test similarity features. Probabilities are corrected for the different share of new animals in test (EM prior adjustment). |
+# | **v2** | Better embedding (power-norm + centering, blended with a shrinkage-LDA projection), query expansion with similar test images, identity score = max image sim + centroid sim, and a **re-ranker (gradient boosting + logistic regression)**: one model scores each candidate identity, one model scores "new individual", using gallery and test-to-test similarity features. Probabilities are corrected for the different share of new animals in test (EM prior adjustment). |
 # | **v3** | v2 + **SIFT keypoint matching** (RootSIFT, ratio test, RANSAC homography) between each test image and the closest gallery images of every candidate identity; inlier counts become extra features for both models. Then a second stage: **neighbour propagation** between test images (photos of the same sighting help each other). |
 #
 # Validation: there is no validation file, so we hold out data from `train.csv` in a way that mimics the test set
 # (some identities fully held out as "new", some images of known identities held out as queries). The split
 # settings were picked so that validation similarity statistics match those of the test set (see the analysis cell).
 #
-# Only the provided features are used (the image folders are never opened). Allowed methods only: PCA, LDA, kNN retrieval, logistic regression, SIFT matching with ratio test and RANSAC.
+# Only the provided features are used (the image folders are never opened). Allowed methods only: PCA, LDA, kNN retrieval, logistic regression, gradient boosting (scikit-learn HistGradientBoosting), SIFT matching with ratio test and RANSAC.
 
 # %%
 import os, time, json, warnings
@@ -23,10 +23,11 @@ from sklearn.discriminant_analysis import LinearDiscriminantAnalysis
 from sklearn.linear_model import LogisticRegression
 from sklearn.preprocessing import StandardScaler
 from sklearn.pipeline import make_pipeline
+from sklearn.ensemble import HistGradientBoostingClassifier
 warnings.filterwarnings('ignore')
 
 SEED = 42
-VAL_SEEDS = [0, 1, 2, 3]          # number of random validation splits (more = more training data for the re-ranker)
+VAL_SEEDS = [0, 1, 2, 3, 4, 5]    # random validation splits (more = more training data for the re-ranker)
 # Validation split settings: fraction of identities held out as "new", fraction of a known identity's images held out,
 # cap on images per identity, and `mix` = share of known identities whose held-out images form one "encounter"
 # (a seed image plus its nearest images of the same animal) instead of random images. mix=1 reproduced the friends'
@@ -35,10 +36,12 @@ SPLIT_CFG = {
     'hyena':   dict(new_frac=0.20, qfrac=0.30, cap=None, mix=1.0),
     'leopard': dict(new_frac=0.25, qfrac=0.30, cap=20, mix=1.0),
 }
-LDA_BLEND = 0.5      # weight of the LDA similarity in the blended similarity
+LDA_BLEND = 0.7      # weight of the LDA similarity in the blended similarity
 PCA_DIM = 384        # PCA dimension before LDA
 CENTROID_W = 0.15    # weight of identity-centroid similarity
 KC = 8               # candidate identities per query passed to the re-ranker
+QE_TAU, QE_W = 0.4, 0.5   # query expansion: average each query with its similar (> QE_TAU) query images
+HGB_W = 0.7          # re-ranker = HGB_W * gradient boosting + (1 - HGB_W) * logistic regression
 USE_SIFT = True      # v3; set False to skip SIFT (v3 is then not produced)
 SIFT_IMGS_PER_ID = 3 # gallery images per candidate identity that are SIFT-matched
 SIFT_RATIO = 0.8
@@ -168,6 +171,9 @@ def retrieve(gal, Xg, qry, Xq, sift=False):
     """gal/qry: DataFrames (id, viewpoint, [identity]). Returns dict with candidates and features."""
     yg = gal['identity'].to_numpy(object); vg = gal['viewpoint'].to_numpy(object); vq = qry['viewpoint'].to_numpy(object)
     G, Q = embed(Xg, yg, Xq)
+    # query expansion: photos from the same sighting are pooled, so a poor photo borrows from better ones
+    A = Q @ Q.T; np.fill_diagonal(A, 0); A = np.where(A > QE_TAU, A, 0); deg = A.sum(1, keepdims=True)
+    Q = l2n(Q + QE_W * (A @ Q) / (deg + 1e-6) * (deg > 0))
     S = Q @ G.T
     Sqq = Q @ Q.T; np.fill_diagonal(Sqq, -9)
     order, starts, names, col = id_layout(yg)
@@ -294,15 +300,24 @@ for sp in ['hyena', 'leopard']:
 
 # %% [markdown]
 # ## 6. Versions 2 and 3: learned re-ranker
-# Leave-one-split-out evaluation: train the two logistic regressions on all splits but one, score the held-out split.
+# Leave-one-split-out evaluation: train the two re-ranker models on all splits but one, score the held-out split.
 
 # %%
 def fit_models(Rs, ys):
     Xi = np.vstack([cand_X(R) for R in Rs])
     yi = np.concatenate([(R['names'][R['top']] == y[:, None]).ravel() for R, y in zip(Rs, ys)])
     Xn = np.vstack([R['qf'] for R in Rs]); yn = np.concatenate([y == 'new_individual' for y in ys])
-    mk = lambda: make_pipeline(StandardScaler(), LogisticRegression(C=1.0, max_iter=5000))
-    return mk().fit(Xi, yi), mk().fit(Xn, yn), float(yn.mean())
+    return Blend().fit(Xi, yi), Blend().fit(Xn, yn), float(yn.mean())
+
+class Blend:
+    """Average of gradient boosting and logistic regression probabilities."""
+    def fit(self, X, y):
+        self.lr = make_pipeline(StandardScaler(), LogisticRegression(C=1.0, max_iter=5000)).fit(X, y)
+        self.gb = HistGradientBoostingClassifier(max_iter=200, learning_rate=0.05, max_leaf_nodes=15, min_samples_leaf=40,
+                                                 l2_regularization=1.0, random_state=SEED).fit(X, y)
+        return self
+    def predict_proba(self, X):
+        return HGB_W * self.gb.predict_proba(X) + (1 - HGB_W) * self.lr.predict_proba(X)
 
 def predict_models(R, mi, mn, prior_shift=0.0):
     p_id = mi.predict_proba(cand_X(R))[:, 1].reshape(R['top'].shape)

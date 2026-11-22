@@ -1,0 +1,64 @@
+# Wildlife Re-Identification (ML Course Project 3)
+
+Kaggle competition: https://www.kaggle.com/competitions/projectwild3
+TA: Adamya (`adamya10000`)
+
+Identify individual spotted hyenas and leopards from precomputed image features (MiewID global descriptors and SIFT
+keypoints), or predict `new_individual`. Metric: MAP@5.
+
+## Contents
+
+| File | What it is |
+|---|---|
+| `wildlife_reid.ipynb` | The full notebook. It builds the three model versions and writes `submission_v1.csv`, `submission_v2.csv`, `submission_v3.csv` and `submission.csv` (the best by validation). |
+| `wildlife_reid.py` | The same code as a plain script (cells separated by `# %%`). |
+| `submissions/` | CSVs produced by the final notebook (`submission_v3.csv` = Kaggle submission #4). |
+| `previous_submissions/` | Kaggle submissions #1 to #3: each teammate adds their own code and CSV here from their own account. |
+| `results/` | `results.json` and the log of each run (validation scores, estimated share of new animals in test). |
+
+## How to run
+
+**On Kaggle (recommended):** open the competition, go to **Code > New Notebook**, use **File > Import Notebook** to
+upload `wildlife_reid.ipynb`, check that the competition data is attached under *Input*, then click **Run All**. It takes about 10
+minutes on CPU, and the CSVs appear under *Output*.
+
+**Locally:** put the competition files in a folder (keep `sift_features_train.npz` and `sift_features_test.npz`, which
+can be either real `.npz` files or folders of `.npy` files), then run
+`DATA_DIR=/path/to/folder python wildlife_reid.py`.
+Requires numpy, pandas, scikit-learn, scipy, opencv-python and joblib.
+
+## Model versions
+
+| Version | Method | Validation MAP@5 (test-weighted) |
+|---|---|---|
+| v1 | Cosine kNN on L2-normalised descriptors; identity score = best image; one `new_individual` threshold per species | see `results/` |
+| v2 | Power-norm + centering blended with shrinkage-LDA projection; identity score + centroid; logistic-regression re-ranker for candidates and for "new"; EM prior correction | see `results/` |
+| v3 | v2 + SIFT matching (RootSIFT, ratio test, RANSAC) as re-ranker features, then neighbour propagation between test images | see `results/` |
+
+## Validation design (important)
+
+A random image hold-out gave about 0.85 for the baseline, but a near-identical submission scored 0.75 on Kaggle. Holding
+out whole "encounters" (a seed image plus its nearest images of the same animal) for known identities, and whole
+identities as new, reproduced the real leaderboard scores of three earlier submissions (0.75 / 0.78 / 0.66) within about 0.02.
+All tuning uses this split.
+
+## Rules compliance
+
+Only the provided features are used; the image folders are never opened. Only methods on the allowed list are used: PCA, LDA,
+kNN retrieval, logistic regression, SIFT matching with ratio test and RANSAC, and kNN graph propagation. No pre-trained
+models, no deep-learning frameworks, no external data.
+
+## Submission log
+
+Kaggle submission numbers (`sub-XX`, also used as git tags) count uploads to the leaderboard. Model versions v1, v2 and v3 are
+the three models inside the final notebook.
+
+| Git tag | Date | What | File | Public LB |
+|---|---|---|---|---|
+| `sub-01` | 2026-11 | Teammate: earlier baseline | `previous_submissions/sub-01/` | 0.75 |
+| `sub-02` | 2026-11 | Teammate: raw cosine kNN + threshold | `previous_submissions/sub-02/` | 0.78 |
+| `sub-03` | 2026-11 | Teammate: PCA-whitened attempt (score dropped, see error analysis) | `previous_submissions/sub-03/` | 0.66 |
+| `sub-04` | 2026-11-22 | Notebook model v3 (global + LDA + re-ranker + SIFT + neighbour propagation) | `submissions/submission_v3.csv` | (fill in) |
+
+Lessons from sub-01 to sub-03: a random image hold-out overestimated the leaderboard score by about 0.10, and PCA whitening hurt.
+This led to the validation redesign below.

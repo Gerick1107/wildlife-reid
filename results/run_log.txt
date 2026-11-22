@@ -1,0 +1,56 @@
+cpus 2 | output dir .
+train (7163, 4) test (2791, 3) features (9954, 2152)
+         count  nunique
+species                
+hyena     1912      205
+leopard   5251      345
+SIFT loaded for 9954 images in 4 s
+hyena queries per split ~ 890 | new fraction 0.485
+leopard queries per split ~ 1249 | new fraction 0.456
+v1 hyena: threshold 0.497  val MAP@5 0.7954
+v1 leopard: threshold 0.541  val MAP@5 0.7733
+v2 hyena: val MAP@5 0.8331  (per split [0.8318 0.8249 0.8372 0.8387])  [4s]
+v2 leopard: val MAP@5 0.8063  (per split [0.802  0.8064 0.8138 0.803 ])  [8s]
+v3 hyena: val MAP@5 0.8430  (per split [0.8501 0.8356 0.842  0.8443])  [104s]
+v3 leopard: val MAP@5 0.8307  (per split [0.8287 0.8338 0.8428 0.8177])  [172s]
+     hyena  leopard  test-weighted
+v1  0.7954   0.7733         0.7829
+v2  0.8331   0.8063         0.8180
+v3  0.8430   0.8307         0.8361
+wrote submission_v1.csv (2791, 2)
+v2 hyena: new share in validation 0.434, estimated in test 0.199
+v2 leopard: new share in validation 0.420, estimated in test 0.295
+wrote submission_v2.csv (2791, 2)
+v3 hyena: new share in validation 0.434, estimated in test 0.205
+v3 leopard: new share in validation 0.420, estimated in test 0.208
+wrote submission_v3.csv (2791, 2)
+submission.csv = v3
+total runtime 419 s
+--- hyena (v3) ---
+  MAP known queries 0.7812 | MAP new queries 0.9568
+  truly new & predicted new first: 0.918 | known but predicted new first: 0.258
+  known top-1 acc 0.699 | known in top-5 0.892
+  MAP by viewpoint:
+              mean  count
+left        0.866    339
+right       0.869    338
+frontleft   0.838     38
+frontright  0.980     25
+backleft    0.752     22
+front       0.412     20
+backright   0.682     11
+back        0.690      7
+up          0.875      4
+down        0.000      1
+--- leopard (v3) ---
+  MAP known queries 0.7162 | MAP new queries 0.9730
+  truly new & predicted new first: 0.946 | known but predicted new first: 0.340
+  known top-1 acc 0.636 | known in top-5 0.827
+  MAP by viewpoint:
+           mean  count
+left     0.850    472
+right    0.874    405
+back     0.773    164
+front    0.759    129
+unknown  0.592     31
+down     0.703     25

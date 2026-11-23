@@ -168,11 +168,12 @@ def match_pair(a, b):
     return len(good), (int(mask.sum()) if mask is not None else 0)
 
 def match_pairs(pairs):
-    from joblib import Parallel, delayed
+    from concurrent.futures import ThreadPoolExecutor   # Python standard library
     todo = list({p for p in pairs if p not in PAIR_CACHE})
     if todo:
         chunks = [todo[i:i + 400] for i in range(0, len(todo), 400)]
-        res = Parallel(n_jobs=N_JOBS, prefer='threads')(delayed(lambda c: [match_pair(*p) for p in c])(c) for c in chunks)
+        with ThreadPoolExecutor(max_workers=N_JOBS) as ex:
+            res = list(ex.map(lambda c: [match_pair(*p) for p in c], chunks))
         for c, r in zip(chunks, res):
             PAIR_CACHE.update(zip(c, r))
     return np.array([PAIR_CACHE[p] for p in pairs], np.float32).reshape(-1, 2)

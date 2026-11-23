@@ -77,6 +77,8 @@ the three models inside the final notebook.
 | `sub-06` | 2026-11-22 | Validation re-calibrated to test near-duplicate statistics; side-aware features and opposite-flank candidates; same-animal pair model + clustering of test images | `submissions/kaggle_history/sub-06.csv` | 0.83902 |
 | `sub-07` | 2026-11-23 | Current notebook: folds grouped by sighting, 24 splits, SVM / quality / compactness / reciprocal features, larger boosting, stage-1 confidence in stage 2 | `submissions/kaggle_history/sub-07.csv` | 0.84913 |
 | `sub-08` | 2026-11-23 | sub-07 with `new_individual` predicted less often (logit shift -1.5 on the new-animal probability): a paired probe of how readily to predict new | `submissions/kaggle_history/sub-08.csv` | 0.85175 |
+| `sub-09` | 2026-11-23 | sub-07 with `new_individual` predicted even less often (logit shift -2.5): overshoots, so the best setting is near sub-08's -1.5 | `submissions/kaggle_history/sub-09.csv` | 0.85018 |
+| `sub-10` | 2026-11-23 | Average of three runs of the notebook pipeline on independent sets of 24 validation splits, at sub-08's new-animal setting (shift -1.5) | `submissions/kaggle_history/sub-10.csv` | 0.85322 |
 
 Lessons from sub-01 to sub-03: a random image hold-out overestimated the leaderboard score by about 0.10, and PCA whitening hurt.
 This led to the validation design described above.

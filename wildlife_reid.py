@@ -27,7 +27,7 @@ from sklearn.ensemble import HistGradientBoostingClassifier
 warnings.filterwarnings('ignore')
 
 SEED = 42
-VAL_SEEDS = list(range(8))       # random validation splits (more = more training data for the re-ranker)
+VAL_SEEDS = list(range(24))      # random validation splits (more = more training data for the re-ranker)
 # Validation split settings: fraction of identities held out as "new", fraction of a known identity's images held out,
 # cap on images per identity, and `mix` = share of known identities whose held-out images form one "encounter"
 # (a seed image plus its nearest images of the same animal) instead of random images. mix=1 reproduced the friends'
@@ -42,10 +42,20 @@ SPLIT_CFG = {
 LDA_BLEND = 0.7      # weight of the LDA similarity in the blended similarity
 PCA_DIM = 384        # PCA dimension before LDA
 CENTROID_W = 0.15    # weight of identity-centroid similarity
-KC = 8               # candidate identities per query passed to the re-ranker (by similarity)
-KX = 4               # extra candidates from the side-normalised opposite-flank ranking
+KC = 12              # candidate identities per query passed to the re-ranker (by similarity)
+KX = 6               # extra candidates from the side-normalised opposite-flank ranking
+RICH_FEATS = True    # extra similarity views and relative-to-best features for the re-ranker
+CLF_FEATS = True     # identity classifier (linear SVM) scores as re-ranker features
+RECIP_FEATS = True   # soft-kNN identity probabilities and reciprocal-rank features
+COMPACT_FEATS = True # similarity relative to how alike each animal's own photos are
+VP_ONEHOT = True     # query viewpoint category as re-ranker input
+QUALITY_FEATS = True # image-quality signals (descriptor norm, keypoint count, cut-out size) as re-ranker input
+TOPCAND_QF = False   # facts about the 3 best candidates as inputs of the "new animal" model (tested: no gain)
+TOPCAND_COLS = lambda nf: [2, 4, 5] + list(range(nf - 13, nf))   # max sim, same-view sim, #photos, side features
 QE_TAU, QE_W = 0.4, 0.5   # query expansion: average each query with its similar (> QE_TAU) query images
 HGB_W = 0.7          # re-ranker = HGB_W * gradient boosting + (1 - HGB_W) * logistic regression
+N_FOLDS = 4          # cross-fitting folds (grouped by sighting)
+GB_ITERS, GB_LEAVES = 600, 63   # gradient boosting size (more helps once there are 16 validation splits of training data)
 USE_SIFT = True      # v3; set False to skip SIFT (v3 is then not produced)
 SIFT_IMGS_PER_ID = 3 # gallery images per candidate identity that are SIFT-matched
 SIFT_RATIO = 0.8
@@ -83,6 +93,31 @@ Xtr = F[[row_of[i] for i in train['id']]]
 Xte = F[[row_of[i] for i in test['id']]]
 print('train', train.shape, 'test', test.shape, 'features', F.shape)
 print(train.groupby('species').identity.agg(['count', 'nunique']))
+
+# Image-quality signals derived from the provided features: raw descriptor norm, number of SIFT keypoints and the
+# extent of the keypoints (cut-out size). Low-quality photos have lower similarity to everything, which should not be
+# read as "new animal".
+def quality_table():
+    qt = {}
+    norms = np.linalg.norm(F, axis=1)
+    for path, ids_ in [(find('sift_features_train.npz', False), train['id']), (find('sift_features_test.npz', False), test['id'])]:
+        if path is None:
+            continue
+        if os.path.isdir(path):
+            get = lambda k: np.load(os.path.join(path, k + '.npy')); keys = None
+        else:
+            z = np.load(path); keys = set(z.files); get = lambda k: z[k]
+        for i in ids_:
+            try:
+                xy = np.asarray(get(f'{i}_xy'), np.float32).reshape(-1, 2)
+            except (KeyError, FileNotFoundError):
+                xy = np.zeros((0, 2), np.float32)
+            w_, h_ = (xy.max(0) if len(xy) else (0.0, 0.0))
+            qt[i] = (np.log1p(len(xy)), np.log1p(w_), np.log1p(h_), np.log((w_ + 1) / (h_ + 1)))
+    out = {i: (np.log(norms[row_of[i]]),) + qt.get(i, (0.0, 0.0, 0.0, 0.0)) for i in row_of}
+    return out
+QUAL = quality_table() if QUALITY_FEATS else {}
+print('quality features for', len(QUAL), 'images')
 
 # %% [markdown]
 # ## 2. SIFT keypoints (v3 only)
@@ -173,12 +208,13 @@ def embed(Xg, yg, Xq):
     lda = LinearDiscriminantAnalysis(solver='eigen', shrinkage='auto').fit(pca.transform(cg[keep]), yg[keep])
     lg, lq = l2n(lda.transform(pca.transform(cg))), l2n(lda.transform(pca.transform(cq)))
     b = LDA_BLEND
-    return np.c_[cg * np.sqrt(1 - b), lg * np.sqrt(b)], np.c_[cq * np.sqrt(1 - b), lq * np.sqrt(b)]
+    parts = dict(c=(cg, cq), l=(lg, lq))
+    return np.c_[cg * np.sqrt(1 - b), lg * np.sqrt(b)], np.c_[cq * np.sqrt(1 - b), lq * np.sqrt(b)], parts
 
 def retrieve(gal, Xg, qry, Xq, sift=False):
     """gal/qry: DataFrames (id, viewpoint, [identity]). Returns dict with candidates and features."""
     yg = gal['identity'].to_numpy(object); vg = gal['viewpoint'].to_numpy(object); vq = qry['viewpoint'].to_numpy(object)
-    G, Q = embed(Xg, yg, Xq)
+    G, Q, parts = embed(Xg, yg, Xq)
     # query expansion: photos from the same sighting are pooled, so a poor photo borrows from better ones
     A = Q @ Q.T; np.fill_diagonal(A, 0); A = np.where(A > QE_TAU, A, 0); deg = A.sum(1, keepdims=True)
     Q = l2n(Q + QE_W * (A @ Q) / (deg + 1e-6) * (deg > 0))
@@ -203,12 +239,14 @@ def retrieve(gal, Xg, qry, Xq, sift=False):
         sd = np.sqrt(((S - mu) ** 2 * mask).sum(1, keepdims=True) / cnt) + 1e-6
         return np.where(Sm > -1, (Sm - mu) / sd, -5.0)
     Z_same, Z_opp = zrow(Smax_same, same), zrow(Smax_opp, opp)
+    # cross-flank evidence only matters for animals that have no photo of the query's flank
+    Z_opp_ns = np.where(n_same == 0, Z_opp, -5.0)
     nimg = np.bincount(col, minlength=len(names))
     Sid = (Smax + CENTROID_W * Scen) / (1 + CENTROID_W)
     # candidates: the KC best identities by similarity, plus up to KX more from the side-normalised opposite-flank ranking
     # (an animal photographed only from the other side is otherwise crowded out by same-side photos of other animals)
     top = np.argsort(-Sid, 1)[:, :KC]
-    order_opp = np.argsort(-Z_opp, 1)
+    order_opp = np.argsort(-Z_opp_ns, 1)
     extra = np.zeros((len(Q), KX), int)
     for i in range(len(Q)):
         have = set(top[i]); add = []
@@ -227,8 +265,83 @@ def retrieve(gal, Xg, qry, Xq, sift=False):
     qf = [s1, s1 - sc[:, 1], sc[:, 1] - sc[:, 2], qq[:, 0], qq[:, 0] - s1, qq[:, 1], qq[:, 2], tk(Smax)[:, 0], side]
     cf = [sc, s1[:, None] - sc, tk(Smax), tk(Scen), tk(Smax_sv), np.log1p(nimg[top]),
           np.broadcast_to(np.arange(top.shape[1]), top.shape).astype(np.float32), np.c_[sc[:, :-1] - sc[:, 1:], np.zeros(len(sc))]]
-    side_cf = [from_opp, np.minimum(tk(rank_opp), 50).astype(np.float32), np.log1p(tk(n_same)), tk(Smax_same), tk(Smax_opp), tk(Z_same), tk(Z_opp), np.broadcast_to((sq != 0)[:, None], top.shape).astype(np.float32), np.broadcast_to(np.isin(vq, ['front', 'back'])[:, None], top.shape).astype(np.float32)]
+    cuts = []   # (feature group, #candidate columns, #query columns) at each group start, for ablation studies
+    cuts.append(('rich', len(cf), len(qf)))
+    if RICH_FEATS:
+        # separate views of similarity (raw cosine, power-normalised, LDA) and top-3 mean per identity, plus each
+        # feature relative to the best candidate of the same query (pointwise models need the comparison spelled out)
+        mx = lambda A: np.maximum.reduceat(A[:, order], starts, axis=1)
+        S_raw = l2n(Xq) @ l2n(Xg).T
+        S_c = parts['c'][1] @ parts['c'][0].T; S_l = parts['l'][1] @ parts['l'][0].T
+        M_raw, M_c, M_l = tk(mx(S_raw)), tk(mx(S_c)), tk(mx(S_l))
+        members = np.split(order, starts[1:])
+        top3 = np.zeros(top.shape, np.float32)
+        for i in range(len(Q)):
+            for k, c in enumerate(top[i]):
+                v = S[i, members[c]]; top3[i, k] = np.sort(v)[-3:].mean() if len(v) >= 3 else v.mean()
+        rel = lambda A: A - A.max(1, keepdims=True)
+        cf += [M_raw, M_c, M_l, top3, rel(M_raw), rel(M_c), rel(M_l), rel(top3), rel(tk(Smax_same)), rel(tk(Z_opp))]
+        qf += [M_raw.max(1), M_l.max(1), np.sort(M_l, 1)[:, -1] - np.sort(M_l, 1)[:, -2], top3.max(1)]
+    cuts.append(('recip', len(cf), len(qf)))
+    if RECIP_FEATS:
+        # soft kNN: softmax over all gallery photos, summed per identity
+        E = np.exp((S - S.max(1, keepdims=True)) / 0.05)
+        Psoft = np.add.reduceat(E[:, order], starts, axis=1); Psoft /= Psoft.sum(1, keepdims=True)
+        # reciprocal rank: rank of this query among all queries, seen from each gallery photo (best over the identity's photos)
+        rq = np.argsort(np.argsort(-S, 0), 0).astype(np.float32)          # rank of query i for gallery photo j
+        Rrec = -np.maximum.reduceat(-rq[:, order], starts, axis=1)        # min rank over the identity's photos
+        lps = np.log(tk(Psoft) + 1e-9)
+        cf += [lps, lps - lps.max(1, keepdims=True), np.log1p(tk(Rrec))]
+        qf += [np.log(Psoft.max(1) + 1e-9), -(Psoft * np.log(Psoft + 1e-12)).sum(1), np.log1p(tk(Rrec)[:, 0])]
+    cuts.append(('vp', len(cf), len(qf)))
+    if VP_ONEHOT:
+        vp_cats = ['left', 'right', 'front', 'back', 'frontleft', 'frontright', 'backleft', 'backright', 'up', 'down', 'unknown']
+        oh = np.stack([(vq == v).astype(np.float32) for v in vp_cats], 1)
+        qf += [oh[:, k] for k in range(oh.shape[1])]
+    cuts.append(('compact', len(cf), len(qf)))
+    if COMPACT_FEATS:
+        # how similar an animal's own gallery photos are to each other (best match of each photo inside the identity)
+        GGi = G @ G.T; np.fill_diagonal(GGi, -9); same_id = yg[:, None] == yg[None, :]
+        nn_in = np.where(same_id, GGi, -9).max(1)                       # each photo's best same-animal match
+        nn_in = np.where(nn_in > -9, nn_in, np.nan)
+        mu_in = pd.Series(nn_in).groupby(col).mean().reindex(range(len(names))).fillna(np.nanmean(nn_in)).values
+        sd_in = pd.Series(nn_in).groupby(col).std().reindex(range(len(names))).fillna(np.nanstd(nn_in)).values + 0.02
+        zin = (tk(Smax) - mu_in[top]) / sd_in[top]
+        cf += [mu_in[top].astype(np.float32), zin.astype(np.float32), (zin - zin.max(1, keepdims=True)).astype(np.float32)]
+        qf += [zin.max(1)]
+    cuts.append(('quality', len(cf), len(qf)))
+    if QUALITY_FEATS:
+        qq_ = np.array([QUAL[i] for i in qry['id']], np.float32); gq_ = np.array([QUAL[i] for i in gal['id']], np.float32)
+        best_img = np.zeros(top.shape, int)                      # best-matching gallery photo of each candidate
+        members_ = np.split(order, starts[1:])
+        for i in range(len(Q)):
+            for k, c in enumerate(top[i]):
+                m_ = members_[c]; best_img[i, k] = m_[np.argmax(S[i, m_])]
+        bq = gq_[best_img]                                       # n x K x 5
+        cf += [bq[:, :, 0], bq[:, :, 1], np.abs(bq[:, :, 2] - qq_[:, None, 2]) + np.abs(bq[:, :, 3] - qq_[:, None, 3]),
+               np.abs(bq[:, :, 4] - qq_[:, None, 4])]
+        qf += [qq_[:, k] for k in range(qq_.shape[1])]
+    cuts.append(('clf', len(cf), len(qf)))
+    if CLF_FEATS:
+        # an identity classifier (linear SVM, one-vs-rest) trained on all gallery photos of each animal
+        from sklearn.svm import LinearSVC
+        pca_c = PCA(min(256, len(G) - 1), random_state=SEED).fit(G)
+        gz, qz = l2n(pca_c.transform(G)), l2n(pca_c.transform(Q))
+        svm = LinearSVC(C=1.0, max_iter=3000).fit(gz, yg)
+        D = svm.decision_function(qz)
+        if D.ndim == 1: D = np.c_[-D, D]
+        pos = {c: k for k, c in enumerate(svm.classes_)}
+        D = D[:, [pos[n] for n in names]]                       # align columns with identity order
+        Dt = tk(D); Dsort = np.sort(D, 1)
+        rank_svm = (D[:, None, :] > Dt[:, :, None]).sum(2).astype(np.float32)
+        cf += [Dt, Dt - Dsort[:, -1:], np.minimum(rank_svm, 50)]
+        qf += [Dsort[:, -1], Dsort[:, -1] - Dsort[:, -2]]
+    cuts.append(('side', len(cf), len(qf)))
+    zns_sorted = np.sort(Z_opp_ns, 1)
+    qf += [zns_sorted[:, -1], zns_sorted[:, -1] - zns_sorted[:, -2], (Z_opp_ns > 2.0).sum(1).astype(np.float32)]
+    side_cf = [tk(Z_opp_ns), tk(Z_opp_ns) - zns_sorted[:, -1:], from_opp, np.minimum(tk(rank_opp), 50).astype(np.float32), np.log1p(tk(n_same)), tk(Smax_same), tk(Smax_opp), tk(Z_same), tk(Z_opp), np.broadcast_to((sq != 0)[:, None], top.shape).astype(np.float32), np.broadcast_to(np.isin(vq, ['front', 'back'])[:, None], top.shape).astype(np.float32)]
     qf += [(tk(n_same) > 0).mean(1), tk(Z_same).max(1), tk(Z_opp).max(1), tk(Z_same)[:, 0], tk(Z_opp)[:, 0], (tk(n_same)[:, 0] > 0).astype(np.float32)]
+    cuts.append(('sift', len(cf), len(qf)))
     if sift:
         # closest SIFT_IMGS_PER_ID gallery images of each candidate identity
         gid = gal['id'].to_numpy(object); qid = qry['id'].to_numpy(object)
@@ -253,9 +366,18 @@ def retrieve(gal, Xg, qry, Xq, sift=False):
         srt = np.sort(li, 1)[:, ::-1]
         others = np.where(li == srt[:, :1], srt[:, 1:2], srt[:, :1])
         cf += [li, lg_, li - others]
+        sift_inl = li
         qf += [li[:, 0], srt[:, 0], srt[:, 0] - srt[:, 1], lg_.max(1)]
+    cuts.append(('side_cf', len(cf), len(qf)))
     cf += side_cf
-    return dict(names=np.asarray(names, object), top=top, sc=sc, Q=Q,
+    cuts.append(('end', len(cf), len(qf)))
+    if TOPCAND_QF:
+        # the "new animal" model only sees query-level inputs: give it the key facts about the 3 best candidates
+        cfa = np.stack(cf, -1)                                   # n x K x F
+        o3 = np.argsort(-sc, 1)[:, :3]
+        qf += [np.take_along_axis(cfa[:, :, f], o3, 1)[:, r] for f in TOPCAND_COLS(cfa.shape[2]) for r in range(3)]
+    extra_out = dict(inl=sift_inl) if sift else {}
+    return dict(names=np.asarray(names, object), top=top, sc=sc, Q=Q, cuts=cuts, **extra_out,
                 qf=np.column_stack(qf).astype(np.float32), cf=np.stack(cf, -1).astype(np.float32))
 
 def cand_X(R):
@@ -300,6 +422,22 @@ def make_split(df, X, seed, new_frac, qfrac, cap, mix, qkeep=1.0):
 # identity, or `new_individual` for held-out identities.
 
 # %%
+# Cross-fitting folds are grouped by "sighting" (photos of one animal linked at similarity > 0.7), so that a query's
+# near-duplicate siblings are never used to train the model that scores it. Real test photos never have siblings in the
+# training data; grouping only by validation split let large models memorise photos and inflated validation scores.
+from scipy.cluster.hierarchy import linkage as _linkage, fcluster as _fcluster
+import hashlib
+SIGHT = {}
+for sp in ['hyena', 'leopard']:
+    m = (train['species'] == sp).values; t_ = train[m].reset_index(drop=True); Z_ = l2n(pw(Xtr[m]) - pw(Xtr[m]).mean(0))
+    for ident, idx in t_.groupby('identity').indices.items():
+        lab = np.ones(len(idx), int) if len(idx) == 1 else _fcluster(_linkage(Z_[idx], 'average', metric='cosine'), 0.3, 'distance')
+        for k, l in zip(idx, lab):
+            SIGHT[t_['id'].iloc[k]] = f'{ident}_{l}'
+def row_folds(qry):
+    return np.array([int(hashlib.md5(SIGHT[i].encode()).hexdigest(), 16) % N_FOLDS for i in qry['id']])
+print('sightings:', len(set(SIGHT.values())), 'for', len(SIGHT), 'training photos')
+
 VAL = {}
 for sp in ['hyena', 'leopard']:
     m = (train['species'] == sp).values
@@ -340,7 +478,8 @@ for sp in ['hyena', 'leopard']:
 
 # %% [markdown]
 # ## 6. Versions 2 and 3: learned re-ranker
-# Leave-one-split-out evaluation: train the two re-ranker models on all splits but one, score the held-out split.
+# Query photos are grouped into 4 folds by sighting. Every query is scored by models trained on the other folds
+# (out-of-fold), which is also how the second stage of v3 gets its training inputs (stacking).
 
 # %%
 def fit_models(Rs, ys):
@@ -353,7 +492,7 @@ class Blend:
     """Average of gradient boosting and logistic regression probabilities."""
     def fit(self, X, y):
         self.lr = make_pipeline(StandardScaler(), LogisticRegression(C=1.0, max_iter=5000)).fit(X, y)
-        self.gb = HistGradientBoostingClassifier(max_iter=200, learning_rate=0.05, max_leaf_nodes=15, min_samples_leaf=40,
+        self.gb = HistGradientBoostingClassifier(max_iter=GB_ITERS, learning_rate=0.05, max_leaf_nodes=GB_LEAVES, min_samples_leaf=40,
                                                  l2_regularization=1.0, random_state=SEED).fit(X, y)
         return self
     def predict_proba(self, X):
@@ -390,7 +529,11 @@ def add_neighbour_feats(R, p_id, p_new):
     nbmax, nbw = Pc.max(1), Pc.sum(1) / (ws.sum(1, keepdims=True) + 1e-6)
     pn = p_new[nb] * ws
     cf2 = np.stack([logit(p_id), nbmax, nbw], -1)
-    qf2 = np.c_[logit(p_new), pn.max(1), pn.sum(1) / (ws.sum(1) + 1e-6), ws[:, 0]]
+    # also tell the "new animal" model how confident the identity model is
+    srt = np.sort(p_id, 1); pnorm = p_id / np.maximum(p_id.sum(1, keepdims=True), 1e-9)
+    ent = -(pnorm * np.log(pnorm + 1e-12)).sum(1)
+    qf2 = np.c_[logit(p_new), pn.max(1), pn.sum(1) / (ws.sum(1) + 1e-6), ws[:, 0],
+                srt[:, -1], srt[:, -2], srt[:, -1] - srt[:, -2], p_id.sum(1), ent]
     return dict(R, qf=np.c_[R['qf'], qf2].astype(np.float32), cf=np.concatenate([R['cf'], cf2], -1).astype(np.float32))
 
 # ---- v3 stage 2b: cluster the query images into "same animal" groups ----
@@ -432,7 +575,7 @@ def clusters(i, j, w, n):
     Dm = np.ones((n, n), np.float32); Dm[i, j] = np.minimum(Dm[i, j], 1 - w); Dm = np.minimum(Dm, Dm.T); np.fill_diagonal(Dm, 0)
     return fcluster(linkage(squareform(Dm, checks=False), 'average'), 1 - CLU_THR, 'distance')
 
-def add_cluster_feats(R, p_id, p_new, lab, inl_col):
+def add_cluster_feats(R, p_id, p_new, lab):
     P = full_matrix(R, p_id); g = pd.DataFrame(P).groupby(lab)
     Pm, Pmax = g.transform('mean').values, g.transform('max').values
     S1 = pd.DataFrame(full_matrix(R, R['sc'])).groupby(lab).transform('max').values
@@ -440,8 +583,8 @@ def add_cluster_feats(R, p_id, p_new, lab, inl_col):
     size = pd.Series(lab).map(pd.Series(lab).value_counts()).values.astype(np.float32)
     pn, s1 = pd.Series(p_new).groupby(lab), pd.Series(R['sc'][:, 0]).groupby(lab)
     cf = [tk(Pm), tk(Pmax), tk(S1), np.repeat(np.log(size)[:, None], R['top'].shape[1], 1)]
-    if inl_col is not None:
-        cf.append(tk(pd.DataFrame(full_matrix(R, R['cf'][:, :, inl_col])).groupby(lab).transform('max').values))
+    if 'inl' in R:   # best SIFT inlier count with this identity anywhere in the cluster
+        cf.append(tk(pd.DataFrame(full_matrix(R, R['inl'])).groupby(lab).transform('max').values))
     qf = np.c_[np.log(size), pn.transform('mean').values, pn.transform('min').values, s1.transform('max').values, s1.transform('mean').values]
     return dict(R, cf=np.concatenate([R['cf'], np.stack(cf, -1)], -1).astype(np.float32), qf=np.c_[R['qf'], qf].astype(np.float32), lab=lab)
 
@@ -452,36 +595,43 @@ def pool(R, p_id, p_new, alpha):
     PP = alpha * P + (1 - alpha) * Pm; top = np.argsort(-PP, 1)[:, :KC + KX]
     return dict(R, top=top), np.take_along_axis(PP, top, 1), alpha * p_new + (1 - alpha) * pm
 
-def stage2_input(R, p_id, p_new, pair_model, qry, sift, inl_col):
-    """Neighbour + cluster features for one query set, from stage-1 predictions and a trained pair model."""
-    i, j, X = pair_feats(R, p_id, p_new, qry, sift)
-    lab = clusters(i, j, pair_model.predict_proba(X)[:, 1], len(p_new))
-    return add_cluster_feats(add_neighbour_feats(R, p_id, p_new), p_id, p_new, lab, inl_col)
+ROW_KEYS = ('top', 'sc', 'qf', 'cf')
+def subR(R, m):
+    """The rows m of a retrieval result (for fitting / predicting a subset of queries)."""
+    return dict(R, **{k: R[k][m] for k in ROW_KEYS if k in R})
 
-def stage2_train_set(Rs, Ys, Qrys, PAIRS, keys, sift, inl_col):
-    """Stage-2 training inputs for each split k in keys, using stage-1 and pair models trained without k."""
-    out = {}
-    for k in keys:
-        inner = [t for t in keys if t != k]
-        mi, mn, _ = fit_models([Rs[t] for t in inner], [Ys[t] for t in inner])
-        pm = fit_pair_model([PAIRS[t] for t in inner])
-        out[k] = stage2_input(Rs[k], *predict_models(Rs[k], mi, mn), pm, Qrys[k], sift, inl_col)
-    return out
+def oof_predict(Rs, Ys, Fs):
+    """Out-of-fold predictions: every query row is scored by models trained on rows of the other (sighting) folds."""
+    out = {s: [np.zeros(Rs[s]['top'].shape, np.float32), np.zeros(len(Ys[s]), np.float32)] for s in Rs}
+    for f in range(N_FOLDS):
+        mi, mn, _ = fit_models([subR(Rs[s], Fs[s] != f) for s in Rs], [Ys[s][Fs[s] != f] for s in Rs])
+        for s in Rs:
+            m = Fs[s] == f
+            if m.any():
+                pid, pn = predict_models(subR(Rs[s], m), mi, mn); out[s][0][m] = pid; out[s][1][m] = pn
+    return {s: (v[0], v[1]) for s, v in out.items()}
 
-def build_pair_data(Rs, Ys, Qrys, keys, sift):
-    """Pair features/labels per split, using leave-one-split-out stage-1 predictions."""
-    out = {}
-    for k in keys:
-        inner = [t for t in keys if t != k]
-        mi, mn, _ = fit_models([Rs[t] for t in inner], [Ys[t] for t in inner])
-        i, j, X = pair_feats(Rs[k], *predict_models(Rs[k], mi, mn), Qrys[k], sift)
-        out[k] = (i, j, X, pair_labels(Qrys[k], i, j))
-    return out
+def oof_pair_weights(PAIRS_sp, Fs):
+    """Out-of-fold same-animal probabilities for the candidate pairs of every split (fold of a pair = fold of its first photo)."""
+    W = {s: np.zeros(len(PAIRS_sp[s][0]), np.float32) for s in PAIRS_sp}
+    for f in range(N_FOLDS):
+        X = np.vstack([PAIRS_sp[s][2][Fs[s][PAIRS_sp[s][0]] != f] for s in PAIRS_sp])
+        y = np.concatenate([PAIRS_sp[s][3][Fs[s][PAIRS_sp[s][0]] != f] for s in PAIRS_sp])
+        pm = HistGradientBoostingClassifier(max_iter=200, learning_rate=0.05, max_leaf_nodes=15, min_samples_leaf=50,
+                                            random_state=SEED).fit(X, y)
+        for s in PAIRS_sp:
+            m = Fs[s][PAIRS_sp[s][0]] == f
+            if m.any():
+                W[s][m] = pm.predict_proba(PAIRS_sp[s][2][m])[:, 1]
+    return W
+
+def stage2_from(R, p_id, p_new, i, j, w):
+    lab = clusters(i, j, w, len(p_new))
+    return add_cluster_feats(add_neighbour_feats(R, p_id, p_new), p_id, p_new, lab)
 
 versions = ['v2'] + (['v3'] if USE_SIFT else [])
-VALR, PAIRS, POOL = {}, {}, {}
+VALR, PAIRS, POOL, AUGS, OOF, FOLDS = {}, {}, {}, {}, {}, {}
 POOL_ALPHAS = [1.0, 0.5, 0.25, 0.0]   # 1.0 = no pooling
-INL_COL = 8                          # index of the SIFT-inlier candidate feature (first SIFT column in retrieve)
 for ver in versions:
     for sp in ['hyena', 'leopard']:
         tt = time.time()
@@ -489,27 +639,30 @@ for ver in versions:
         VALR[(ver, sp)] = Rs
         Ys = {s: VAL[(sp, s)]['y'] for s in VAL_SEEDS}
         Qrys = {s: VAL[(sp, s)]['qry'] for s in VAL_SEEDS}
-        if ver == 'v3':
-            PAIRS[sp] = build_pair_data(Rs, Ys, Qrys, VAL_SEEDS, USE_SIFT)
-        sc, pooled_sc = [], {a: [] for a in POOL_ALPHAS}
-        for hold in VAL_SEEDS:
-            tr_s = [s for s in VAL_SEEDS if s != hold]
-            mi, mn, _ = fit_models([Rs[s] for s in tr_s], [Ys[s] for s in tr_s])
-            p_id, p_new = predict_models(Rs[hold], mi, mn)
-            if ver == 'v3':   # stage 2 (nested: the held-out split's labels are never used for its own features)
-                aug = stage2_train_set(Rs, Ys, Qrys, PAIRS[sp], tr_s, USE_SIFT, INL_COL)
-                mi2, mn2, _ = fit_models([aug[s] for s in tr_s], [Ys[s] for s in tr_s])
-                Rh = stage2_input(Rs[hold], p_id, p_new, fit_pair_model([PAIRS[sp][s] for s in tr_s]), Qrys[hold], USE_SIFT, INL_COL)
-                p_id, p_new = predict_models(Rh, mi2, mn2)
-                for a in POOL_ALPHAS:
-                    pooled_sc[a].append(map5(rank_labels(*pool(Rh, p_id, p_new, a)), Ys[hold]))
-                sc.append(map5(rank_labels(Rh, p_id, p_new), Ys[hold]))
-            else:
-                sc.append(map5(rank_labels(Rs[hold], p_id, p_new), Ys[hold]))
-        if ver == 'v3':
+        Fs = {s: row_folds(Qrys[s]) for s in VAL_SEEDS}; FOLDS[sp] = Fs
+        P1 = oof_predict(Rs, Ys, Fs)
+        if ver == 'v2':
+            for s in VAL_SEEDS:
+                Rs[s].pop('Q', None)          # embeddings are not needed any more (saves memory)
+            OOF[(ver, sp)] = {s: (Rs[s], P1[s]) for s in VAL_SEEDS}
+            sc = [map5(rank_labels(Rs[s], *P1[s]), Ys[s]) for s in VAL_SEEDS]
+        else:
+            # same-animal pair data for every split (pair features use the out-of-fold stage-1 predictions)
+            PAIRS[sp] = {}
+            for s in VAL_SEEDS:
+                i, j, X = pair_feats(Rs[s], *P1[s], Qrys[s], USE_SIFT)
+                PAIRS[sp][s] = (i, j, X, pair_labels(Qrys[s], i, j))
+            W = oof_pair_weights(PAIRS[sp], Fs)
+            AUG = {s: stage2_from(Rs[s], *P1[s], PAIRS[sp][s][0], PAIRS[sp][s][1], W[s]) for s in VAL_SEEDS}
+            for s in VAL_SEEDS:                   # embeddings are not needed any more (saves memory)
+                Rs[s].pop('Q', None); AUG[s].pop('Q', None)
+            AUGS[sp] = AUG
+            P2 = oof_predict(AUG, Ys, Fs)
+            pooled_sc = {a: [map5(rank_labels(*pool(AUG[s], *P2[s], a)), Ys[s]) for s in VAL_SEEDS] for a in POOL_ALPHAS}
             POOL[sp] = max(POOL_ALPHAS, key=lambda a: np.mean(pooled_sc[a]))
             print(f'  cluster pooling: ' + ', '.join(f'alpha {a}: {np.mean(v):.4f}' for a, v in pooled_sc.items()) + f' -> alpha {POOL[sp]}')
             sc = pooled_sc[POOL[sp]]
+            OOF[(ver, sp)] = {s: (AUG[s], P2[s]) for s in VAL_SEEDS}
         results[(ver, sp)] = float(np.mean(sc))
         print(f'{ver} {sp}: val MAP@5 {np.mean(sc):.4f}  (per split {np.round(sc, 4)})  [{time.time() - tt:.0f}s]')
 
@@ -552,11 +705,11 @@ for ver in versions:
         m, mt = (train['species'] == sp).values, (test['species'] == sp).values
         Rt = retrieve(train[m].reset_index(drop=True), Xtr[m], test[mt].reset_index(drop=True), Xte[mt], sift=(ver == 'v3'))
         if ver == 'v3':
-            Qrys = {s: VAL[(sp, s)]['qry'] for s in VAL_SEEDS}
-            Rt = stage2_input(Rt, *predict_models(Rt, mi, mn), fit_pair_model([PAIRS[sp][s] for s in VAL_SEEDS]),
-                              test[mt].reset_index(drop=True), USE_SIFT, INL_COL)
-            aug = stage2_train_set(Rs, Ys, Qrys, PAIRS[sp], VAL_SEEDS, USE_SIFT, INL_COL)
-            mi, mn, pv = fit_models([aug[s] for s in VAL_SEEDS], [Ys[s] for s in VAL_SEEDS])
+            p1 = predict_models(Rt, mi, mn)
+            i_t, j_t, X_t = pair_feats(Rt, *p1, test[mt].reset_index(drop=True), USE_SIFT)
+            w_t = fit_pair_model([PAIRS[sp][s] for s in VAL_SEEDS]).predict_proba(X_t)[:, 1]
+            Rt = stage2_from(Rt, *p1, i_t, j_t, w_t)
+            mi, mn, pv = fit_models([AUGS[sp][s] for s in VAL_SEEDS], [Ys[s] for s in VAL_SEEDS])
             print(f'  test clusters ({sp}): {len(np.unique(Rt["lab"]))} groups for {len(Rt["lab"])} images')
         _, p_raw = predict_models(Rt, mi, mn)
         pi = em_prior(p_raw, pv)
@@ -587,23 +740,14 @@ print('total runtime', round(time.time() - t0), 's')
 # %%
 ver = versions[-1]
 for sp in ['hyena', 'leopard']:
-    Rs = VALR[(ver, sp)]; hold = VAL_SEEDS[0]; tr_s = [s for s in VAL_SEEDS if s != hold]
-    Ys = {s: VAL[(sp, s)]['y'] for s in VAL_SEEDS}
-    mi, mn, _ = fit_models([Rs[s] for s in tr_s], [Ys[s] for s in tr_s])
-    p_id, p_new = predict_models(Rs[hold], mi, mn); Rh = Rs[hold]
-    if ver == 'v3':
-        Qrys = {s: VAL[(sp, s)]['qry'] for s in VAL_SEEDS}
-        aug = stage2_train_set(Rs, Ys, Qrys, PAIRS[sp], tr_s, USE_SIFT, INL_COL)
-        mi2, mn2, _ = fit_models([aug[s] for s in tr_s], [Ys[s] for s in tr_s])
-        Rh = stage2_input(Rs[hold], p_id, p_new, fit_pair_model([PAIRS[sp][s] for s in tr_s]), Qrys[hold], USE_SIFT, INL_COL)
-        p_id, p_new = predict_models(Rh, mi2, mn2)
-        pred = rank_labels(*pool(Rh, p_id, p_new, POOL[sp]))
-    else:
-        pred = rank_labels(Rh, p_id, p_new)
-    y = Ys[hold]
+    preds, ys_, vps = [], [], []
+    for s in VAL_SEEDS:
+        R_, (p_id, p_new) = OOF[(ver, sp)][s]
+        preds.append(rank_labels(*pool(R_, p_id, p_new, POOL[sp])) if ver == 'v3' else rank_labels(R_, p_id, p_new))
+        ys_.append(VAL[(sp, s)]['y']); vps.append(VAL[(sp, s)]['qry']['viewpoint'].values)
+    pred, y, vp = np.vstack(preds), np.concatenate(ys_), np.concatenate(vps)
     isnew = y == 'new_individual'; first_new = pred[:, 0] == 'new_individual'
-    vp = VAL[(sp, hold)]['qry']['viewpoint'].values
-    print(f'--- {sp} ({ver}) ---')
+    print(f'--- {sp} ({ver}), all validation splits ---')
     print(f'  MAP known queries {map5(pred[~isnew], y[~isnew]):.4f} | MAP new queries {map5(pred[isnew], y[isnew]):.4f}')
     print(f'  truly new & predicted new first: {np.mean(first_new[isnew]):.3f} | known but predicted new first: {np.mean(first_new[~isnew]):.3f}')
     print(f'  known top-1 acc {np.mean(pred[~isnew, 0] == y[~isnew]):.3f} | known in top-5 {np.mean((pred[~isnew] == y[~isnew, None]).any(1)):.3f}')

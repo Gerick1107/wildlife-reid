@@ -79,6 +79,8 @@ the three models inside the final notebook.
 | `sub-08` | 2026-11-23 | sub-07 with `new_individual` predicted less often (logit shift -1.5 on the new-animal probability): a paired probe of how readily to predict new | `submissions/kaggle_history/sub-08.csv` | 0.85175 |
 | `sub-09` | 2026-11-23 | sub-07 with `new_individual` predicted even less often (logit shift -2.5): overshoots, so the best setting is near sub-08's -1.5 | `submissions/kaggle_history/sub-09.csv` | 0.85018 |
 | `sub-10` | 2026-11-23 | Average of three runs of the notebook pipeline on independent sets of 24 validation splits, at sub-08's new-animal setting (shift -1.5) | `submissions/kaggle_history/sub-10.csv` | 0.85322 |
+| `sub-11` | 2026-11-24 | Viewpoint nuisance projection (40 directions removed from the descriptor) + weighted ensemble with the three sub-10 runs, new-animal shift -1.5 | `submissions/kaggle_history/sub-11.csv` | 0.86581 |
+| `sub-12` | 2026-11-24 | sub-11 with a stronger new-animal shift for leopards only (-2.5): worse, so -1.5 is right for both species | `submissions/kaggle_history/sub-12.csv` | 0.86057 |
 
 Lessons from sub-01 to sub-03: a random image hold-out overestimated the leaderboard score by about 0.10, and PCA whitening hurt.
 This led to the validation design described above.

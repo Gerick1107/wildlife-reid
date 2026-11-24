@@ -40,6 +40,8 @@ SPLIT_CFG = {
     'leopard': dict(new_frac=0.25, qfrac=0.30, cap=20, mix=0.8, qkeep=0.55),
 }
 LDA_BLEND = 0.7      # weight of the LDA similarity in the blended similarity
+NAP_K = 40           # viewpoint directions removed from the descriptor (nuisance attribute projection); 0 = off
+NAP_SIGHT_K = {}     # sighting directions removed per species (tested: hurts in the full pipeline, so off)
 PCA_DIM = 384        # PCA dimension before LDA
 CENTROID_W = 0.15    # weight of identity-centroid similarity
 KC = 12              # candidate identities per query passed to the re-ranker (by similarity)
@@ -201,9 +203,48 @@ SIDE = {'left': 1, 'frontleft': 1, 'backleft': 1, 'right': -1, 'frontright': -1,
 def side_of(v):
     return np.array([SIDE.get(x, 0) for x in v], np.int8)
 
-def embed(Xg, yg, Xq):
+NAP_GROUPS = {'left': 'L', 'frontleft': 'L', 'backleft': 'L', 'right': 'R', 'frontright': 'R', 'backright': 'R',
+              'front': 'F', 'back': 'B'}
+def nap_directions(C, y, v, k):
+    """Nuisance attribute projection: directions along which the SAME animal's descriptor moves when only the
+    viewpoint changes (differences between an animal's per-viewpoint mean descriptors), estimated on gallery animals."""
+    g = np.array([NAP_GROUPS.get(x, '') for x in v], object)
+    diffs = []
+    for ident, idx in pd.Series(np.arange(len(y))).groupby(y).indices.items():
+        means = [C[idx[g[idx] == gg]].mean(0) for gg in sorted(set(g[idx])) if gg]
+        diffs += [means[a] - means[b] for a in range(len(means)) for b in range(a + 1, len(means))]
+    if len(diffs) < 2:
+        return None
+    return np.linalg.svd(np.array(diffs), full_matrices=False)[2][:min(k, len(diffs))]
+
+def sighting_directions(C, y, v, sights, k):
+    """Directions along which the SAME animal's descriptor moves between sightings of the same flank
+    (light, season, background), estimated on gallery animals."""
+    g = np.array([NAP_GROUPS.get(x, '') for x in v], object)
+    diffs = []
+    for ident, idx in pd.Series(np.arange(len(y))).groupby(y).indices.items():
+        for gg in set(g[idx]):
+            if not gg:
+                continue
+            sub = idx[g[idx] == gg]
+            means = [C[sub[sights[sub] == s_]].mean(0) for s_ in sorted(set(sights[sub]))]
+            diffs += [means[a] - means[b] for a in range(len(means)) for b in range(a + 1, len(means))]
+    if len(diffs) < 2:
+        return None
+    return np.linalg.svd(np.array(diffs), full_matrices=False)[2][:min(k, len(diffs))]
+
+def embed(Xg, yg, Xq, vg=None, gids=None, species=None):
     pg, pq = pw(Xg), pw(Xq); mu = pg.mean(0)
     cg, cq = l2n(pg - mu), l2n(pq - mu)
+    if NAP_K and vg is not None:
+        dirs = [nap_directions(cg, yg, vg, NAP_K)]
+        ks = NAP_SIGHT_K.get(species, 0)
+        if ks and gids is not None:
+            dirs.append(sighting_directions(cg, yg, vg, np.array([SIGHT[i] for i in gids], object), ks))
+        dirs = [d for d in dirs if d is not None]
+        if dirs:   # remove viewpoint and sighting directions, so the same animal matches across flanks and sightings
+            Pn = np.linalg.qr(np.vstack(dirs).T)[0].T
+            cg, cq = l2n(cg - (cg @ Pn.T) @ Pn), l2n(cq - (cq @ Pn.T) @ Pn)
     cnt = pd.Series(yg).value_counts(); keep = np.isin(yg, cnt[cnt >= 2].index)
     pca = PCA(min(PCA_DIM, len(cg) - 1), random_state=SEED).fit(cg)
     lda = LinearDiscriminantAnalysis(solver='eigen', shrinkage='auto').fit(pca.transform(cg[keep]), yg[keep])
@@ -215,7 +256,7 @@ def embed(Xg, yg, Xq):
 def retrieve(gal, Xg, qry, Xq, sift=False):
     """gal/qry: DataFrames (id, viewpoint, [identity]). Returns dict with candidates and features."""
     yg = gal['identity'].to_numpy(object); vg = gal['viewpoint'].to_numpy(object); vq = qry['viewpoint'].to_numpy(object)
-    G, Q, parts = embed(Xg, yg, Xq)
+    G, Q, parts = embed(Xg, yg, Xq, vg, gal['id'].to_numpy(object), gal['species'].iloc[0])
     # query expansion: photos from the same sighting are pooled, so a poor photo borrows from better ones
     A = Q @ Q.T; np.fill_diagonal(A, 0); A = np.where(A > QE_TAU, A, 0); deg = A.sum(1, keepdims=True)
     Q = l2n(Q + QE_W * (A @ Q) / (deg + 1e-6) * (deg > 0))

@@ -72,7 +72,7 @@ the three models inside the final notebook.
 | `sub-01` | 2026-11 | Teammate: earlier baseline | `previous_submissions/sub-01/` | 0.75 |
 | `sub-02` | 2026-11 | Teammate: raw cosine kNN + threshold | `previous_submissions/sub-02/` | 0.78 |
 | `sub-03` | 2026-11 | Teammate: PCA-whitened attempt (score dropped, see error analysis) | `previous_submissions/sub-03/` | 0.66 |
-| `sub-04` | 2026-11-22 | Notebook model v3 (global + LDA + logistic re-ranker + SIFT + neighbour propagation) | `submissions/kaggle_history/sub-04_LB0.81924.csv` | 0.81924 |
+| `sub-04` | 2026-11-22 | Notebook model v3 (global + LDA + logistic re-ranker + SIFT + neighbour propagation) | `submissions/kaggle_history/sub-04.csv` | 0.81924 |
 | `sub-05` | 2026-11-22 | v3 + query expansion over test images, LDA blend 0.7, gradient boosting + logistic re-ranker, 6 validation splits | `submissions/kaggle_history/sub-05.csv` | 0.83468 |
 | `sub-06` | 2026-11-22 | Validation re-calibrated to test near-duplicate statistics; side-aware features and opposite-flank candidates; same-animal pair model + clustering of test images | `submissions/kaggle_history/sub-06.csv` | 0.83902 |
 | `sub-07` | 2026-11-23 | Current notebook: folds grouped by sighting, 24 splits, SVM / quality / compactness / reciprocal features, larger boosting, stage-1 confidence in stage 2 | `submissions/kaggle_history/sub-07.csv` | 0.84913 |
@@ -81,6 +81,7 @@ the three models inside the final notebook.
 | `sub-10` | 2026-11-23 | Average of three runs of the notebook pipeline on independent sets of 24 validation splits, at sub-08's new-animal setting (shift -1.5) | `submissions/kaggle_history/sub-10.csv` | 0.85322 |
 | `sub-11` | 2026-11-24 | Viewpoint nuisance projection (40 directions removed from the descriptor) + weighted ensemble with the three sub-10 runs, new-animal shift -1.5 | `submissions/kaggle_history/sub-11.csv` | 0.86581 |
 | `sub-12` | 2026-11-24 | sub-11 with a stronger new-animal shift for leopards only (-2.5): worse, so -1.5 is right for both species | `submissions/kaggle_history/sub-12.csv` | 0.86057 |
+| `sub-13` | 2026-11-24 | Three full runs with the viewpoint projection (independent validation splits), averaged; new-animal shift -1.5 | `submissions/kaggle_history/sub-13.csv` | 0.86581 |
 
 Lessons from sub-01 to sub-03: a random image hold-out overestimated the leaderboard score by about 0.10, and PCA whitening hurt.
 This led to the validation design described above.

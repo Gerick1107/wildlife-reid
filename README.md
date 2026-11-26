@@ -82,6 +82,13 @@ the three models inside the final notebook.
 | `sub-11` | 2026-11-24 | Viewpoint nuisance projection (40 directions removed from the descriptor) + weighted ensemble with the three sub-10 runs, new-animal shift -1.5 | `submissions/kaggle_history/sub-11.csv` | 0.86581 |
 | `sub-12` | 2026-11-24 | sub-11 with a stronger new-animal shift for leopards only (-2.5): worse, so -1.5 is right for both species | `submissions/kaggle_history/sub-12.csv` | 0.86057 |
 | `sub-13` | 2026-11-24 | Three full runs with the viewpoint projection (independent validation splits), averaged; new-animal shift -1.5 | `submissions/kaggle_history/sub-13.csv` | 0.86581 |
+| `sub-14` | 2026-11-24 | sub-13 with the hyena new-animal shift at -0.5 (more "new"): worse | `submissions/kaggle_history/sub-14.csv` | 0.86359 |
+| `sub-15` | 2026-11-24 | sub-13 with the hyena new-animal shift at -2.5 (less "new"): better; leopards stay at -1.5 | `submissions/kaggle_history/sub-15.csv` | 0.86743 |
+| `sub-16` | 2026-11-25 | sub-15 with the hyena new-animal shift at -3.5: overshoots, so -2.5 is the hyena optimum | `submissions/kaggle_history/sub-16.csv` | 0.86632 |
+| `sub-17` | 2026-11-25 | sub-15 settings + a fourth run removing 80 viewpoint directions: slightly worse | `submissions/kaggle_history/sub-17.csv` | 0.86569 |
+| `sub-18` | 2026-11-25 | Re-ranker trained with cross-view queries weighted x3 and 10 opposite-flank candidates, averaged 50/50 with the sub-15 runs at sub-15's share of new-first answers: worse | `submissions/kaggle_history/sub-18.csv` | 0.86368 |
+| `sub-19` | 2026-11-25 | The cross-view-weighted re-ranker of sub-18 alone: worse, so re-weighting the training queries does not transfer to the test set | `submissions/kaggle_history/sub-19.csv` | 0.85907 |
+| `sub-20` | 2026-11-25 | LDA weight in the blended similarity lowered from 0.7 to 0.4, and opposite-flank features and candidates computed without LDA (LDA hurts matching across flanks); two such runs (weight 2 each) averaged with the three sub-15 runs (weight 0.67 each), at sub-15's share of new-first answers | `submissions/kaggle_history/sub-20.csv` | 0.86799 |
 
 Lessons from sub-01 to sub-03: a random image hold-out overestimated the leaderboard score by about 0.10, and PCA whitening hurt.
 This led to the validation design described above.

@@ -14,6 +14,16 @@
 # settings were picked so that validation similarity statistics match those of the test set (see the analysis cell).
 #
 # Only the provided features are used (the image folders are never opened). Allowed methods only: PCA, LDA, kNN retrieval, logistic regression, gradient boosting (scikit-learn HistGradientBoosting), SIFT matching with ratio test and RANSAC.
+#
+# **Final models.** v2 and v3 are each the average of six runs of the training pipeline below: two descriptor settings
+# (A: LDA weight 0.4, PCA 384; B: LDA weight 0.4, PCA 512, LDA shrinkage 0.2) x three independent sets of 24 validation
+# splits (seed offsets 0, 24, 48). The final v3 is our best Kaggle submission (sub-29, public 0.87080).
+#
+# **Two modes.**
+# * `TRAIN = False` (default, a few minutes): computes v1, then builds v2 and v3 from the six saved run artifacts
+#   (`artifacts/<run>_test_probs.pkl`, the test probabilities each trained run produced).
+# * `TRAIN = True` (40-90 minutes per run): trains one run (`RUN_NAME`, e.g. `B24`) from scratch and saves its artifact to
+#   the output folder. Training all six runs and then running with `TRAIN = False` reproduces the final files.
 
 # %%
 import os, time, json, warnings
@@ -27,7 +37,13 @@ from sklearn.ensemble import HistGradientBoostingClassifier
 warnings.filterwarnings('ignore')
 
 SEED = 42
-SEED_OFFSET = int(os.environ.get('SEED_OFFSET', 0))   # runs of the final ensemble use 0, 24 and 48
+TRAIN = os.environ.get('TRAIN', '0') == '1'   # True: train one run and save its artifact; False: build final files from saved artifacts
+RUN_NAME = os.environ.get('RUN_NAME', 'A0')     # run to train: setting letter (A or B) + seed offset (0, 24 or 48)
+FINAL_RUNS = os.environ.get('FINAL_RUNS', 'A0,A24,A48,B0,B24,B48').split(',')   # runs averaged into the final v2 / v3
+FINAL_SHARE = {'hyena': float(os.environ.get('SHARE_HYENA', 0.3805)), 'leopard': float(os.environ.get('SHARE_LEOPARD', 0.405))}
+# share of test images answered new_individual first, tuned on the public leaderboard (hyena: sub-14..16; leopard: sub-12, 29, 30)
+_RUN_SETTINGS = {'A': {}, 'B': {'PCA_DIM': '512', 'LDA_SHRINK': '0.2'}}.get(RUN_NAME[0], {})
+SEED_OFFSET = int(os.environ.get('SEED_OFFSET', RUN_NAME[1:] or 0))   # runs of the final ensemble use 0, 24 and 48
 VAL_SEEDS = list(range(SEED_OFFSET, SEED_OFFSET + 24))   # random validation splits (more = more training data for the re-ranker)
 # Validation split settings: fraction of identities held out as "new", fraction of a known identity's images held out,
 # cap on images per identity, and `mix` = share of known identities whose held-out images form one "encounter"
@@ -44,8 +60,8 @@ LDA_BLEND = float(os.environ.get('LDA_BLEND', 0.4))   # weight of the LDA simila
 NAP_K = int(os.environ.get('NAP_K', 40))   # viewpoint directions removed from the descriptor (nuisance attribute projection); 0 = off
 DESC_POW = float(os.environ.get('DESC_POW', 0.5))   # power normalisation of the descriptor (0.5 = signed square root)
 NAP_SIGHT_K = {}     # sighting directions removed per species (tested: hurts in the full pipeline, so off)
-PCA_DIM = int(os.environ.get('PCA_DIM', 384))        # PCA dimension before LDA
-LDA_SHRINK = os.environ.get('LDA_SHRINK', 'auto')   # LDA covariance shrinkage ('auto' = Ledoit-Wolf, or a number)
+PCA_DIM = int(os.environ.get('PCA_DIM', _RUN_SETTINGS.get('PCA_DIM', 384)))        # PCA dimension before LDA
+LDA_SHRINK = os.environ.get('LDA_SHRINK', _RUN_SETTINGS.get('LDA_SHRINK', 'auto'))   # LDA covariance shrinkage ('auto' = Ledoit-Wolf, or a number)
 LDA_SHRINK = LDA_SHRINK if LDA_SHRINK == 'auto' else float(LDA_SHRINK)
 CENTROID_W = 0.15    # weight of identity-centroid similarity
 KC = 12              # candidate identities per query passed to the re-ranker (by similarity)
@@ -136,7 +152,7 @@ print('quality features for', len(QUAL), 'images')
 SIFT = {}
 p_tr = find('sift_features_train.npz', False)
 p_te = find('sift_features_test.npz', False)
-if USE_SIFT and p_tr and p_te:
+if TRAIN and USE_SIFT and p_tr and p_te:
     import cv2
     cv2.setNumThreads(1)
     def load_sift(path, id_list):
@@ -158,7 +174,7 @@ if USE_SIFT and p_tr and p_te:
     print('SIFT loaded for', len(SIFT), 'images in', round(time.time() - t0), 's')
 else:
     USE_SIFT = False
-    print('SIFT files not found or disabled: v3 will be skipped')
+    print('SIFT not loaded (only needed when TRAIN = True)' if not TRAIN else 'SIFT files not found or disabled: v3 will be skipped')
 
 PAIR_CACHE = {}
 def match_pair(a, b):
@@ -687,52 +703,54 @@ def stage2_from(R, p_id, p_new, i, j, w):
     lab = clusters(i, j, w, len(p_new))
     return add_cluster_feats(add_neighbour_feats(R, p_id, p_new), p_id, p_new, lab)
 
-versions = ['v2'] + (['v3'] if USE_SIFT else [])
-VALR, PAIRS, POOL, AUGS, OOF, FOLDS = {}, {}, {}, {}, {}, {}
-POOL_ALPHAS = [1.0, 0.5, 0.25, 0.0]   # 1.0 = no pooling
-for ver in versions:
-    for sp in ['hyena', 'leopard']:
-        tt = time.time()
-        Rs = {s: retrieve(VAL[(sp, s)]['gal'], VAL[(sp, s)]['Xg'], VAL[(sp, s)]['qry'], VAL[(sp, s)]['Xq'], sift=(ver == 'v3')) for s in VAL_SEEDS}
-        VALR[(ver, sp)] = Rs
-        Ys = {s: VAL[(sp, s)]['y'] for s in VAL_SEEDS}
-        Qrys = {s: VAL[(sp, s)]['qry'] for s in VAL_SEEDS}
-        Fs = {s: row_folds(Qrys[s]) for s in VAL_SEEDS}; FOLDS[sp] = Fs
-        P1 = oof_predict(Rs, Ys, Fs)
-        if ver == 'v2':
-            for s in VAL_SEEDS:
-                Rs[s].pop('Q', None)          # embeddings are not needed any more (saves memory)
-            OOF[(ver, sp)] = {s: (Rs[s], P1[s]) for s in VAL_SEEDS}
-            sc = [map5(rank_labels(Rs[s], *P1[s]), Ys[s]) for s in VAL_SEEDS]
-        else:
-            # same-animal pair data for every split (pair features use the out-of-fold stage-1 predictions)
-            PAIRS[sp] = {}
-            for s in VAL_SEEDS:
-                i, j, X = pair_feats(Rs[s], *P1[s], Qrys[s], USE_SIFT)
-                PAIRS[sp][s] = (i, j, X, pair_labels(Qrys[s], i, j))
-            W = oof_pair_weights(PAIRS[sp], Fs)
-            AUG = {s: stage2_from(Rs[s], *P1[s], PAIRS[sp][s][0], PAIRS[sp][s][1], W[s]) for s in VAL_SEEDS}
-            for s in VAL_SEEDS:                   # embeddings are not needed any more (saves memory)
-                Rs[s].pop('Q', None); AUG[s].pop('Q', None)
-            AUGS[sp] = AUG
-            P2 = oof_predict(AUG, Ys, Fs)
-            pooled_sc = {a: [map5(rank_labels(*pool(AUG[s], *P2[s], a)), Ys[s]) for s in VAL_SEEDS] for a in POOL_ALPHAS}
-            POOL[sp] = max(POOL_ALPHAS, key=lambda a: np.mean(pooled_sc[a]))
-            print(f'  cluster pooling: ' + ', '.join(f'alpha {a}: {np.mean(v):.4f}' for a, v in pooled_sc.items()) + f' -> alpha {POOL[sp]}')
-            sc = pooled_sc[POOL[sp]]
-            OOF[(ver, sp)] = {s: (AUG[s], P2[s]) for s in VAL_SEEDS}
-        results[(ver, sp)] = float(np.mean(sc))
-        print(f'{ver} {sp}: val MAP@5 {np.mean(sc):.4f}  (per split {np.round(sc, 4)})  [{time.time() - tt:.0f}s]')
+if TRAIN:
+    versions = ['v2'] + (['v3'] if USE_SIFT else [])
+    VALR, PAIRS, POOL, AUGS, OOF, FOLDS = {}, {}, {}, {}, {}, {}
+    POOL_ALPHAS = [1.0, 0.5, 0.25, 0.0]   # 1.0 = no pooling
+    for ver in versions:
+        for sp in ['hyena', 'leopard']:
+            tt = time.time()
+            Rs = {s: retrieve(VAL[(sp, s)]['gal'], VAL[(sp, s)]['Xg'], VAL[(sp, s)]['qry'], VAL[(sp, s)]['Xq'], sift=(ver == 'v3')) for s in VAL_SEEDS}
+            VALR[(ver, sp)] = Rs
+            Ys = {s: VAL[(sp, s)]['y'] for s in VAL_SEEDS}
+            Qrys = {s: VAL[(sp, s)]['qry'] for s in VAL_SEEDS}
+            Fs = {s: row_folds(Qrys[s]) for s in VAL_SEEDS}; FOLDS[sp] = Fs
+            P1 = oof_predict(Rs, Ys, Fs)
+            if ver == 'v2':
+                for s in VAL_SEEDS:
+                    Rs[s].pop('Q', None)          # embeddings are not needed any more (saves memory)
+                OOF[(ver, sp)] = {s: (Rs[s], P1[s]) for s in VAL_SEEDS}
+                sc = [map5(rank_labels(Rs[s], *P1[s]), Ys[s]) for s in VAL_SEEDS]
+            else:
+                # same-animal pair data for every split (pair features use the out-of-fold stage-1 predictions)
+                PAIRS[sp] = {}
+                for s in VAL_SEEDS:
+                    i, j, X = pair_feats(Rs[s], *P1[s], Qrys[s], USE_SIFT)
+                    PAIRS[sp][s] = (i, j, X, pair_labels(Qrys[s], i, j))
+                W = oof_pair_weights(PAIRS[sp], Fs)
+                AUG = {s: stage2_from(Rs[s], *P1[s], PAIRS[sp][s][0], PAIRS[sp][s][1], W[s]) for s in VAL_SEEDS}
+                for s in VAL_SEEDS:                   # embeddings are not needed any more (saves memory)
+                    Rs[s].pop('Q', None); AUG[s].pop('Q', None)
+                AUGS[sp] = AUG
+                P2 = oof_predict(AUG, Ys, Fs)
+                pooled_sc = {a: [map5(rank_labels(*pool(AUG[s], *P2[s], a)), Ys[s]) for s in VAL_SEEDS] for a in POOL_ALPHAS}
+                POOL[sp] = max(POOL_ALPHAS, key=lambda a: np.mean(pooled_sc[a]))
+                print(f'  cluster pooling: ' + ', '.join(f'alpha {a}: {np.mean(v):.4f}' for a, v in pooled_sc.items()) + f' -> alpha {POOL[sp]}')
+                sc = pooled_sc[POOL[sp]]
+                OOF[(ver, sp)] = {s: (AUG[s], P2[s]) for s in VAL_SEEDS}
+            results[(ver, sp)] = float(np.mean(sc))
+            print(f'{ver} {sp}: val MAP@5 {np.mean(sc):.4f}  (per split {np.round(sc, 4)})  [{time.time() - tt:.0f}s]')
 
 # %% [markdown]
 # ## 7. Validation summary
 # Test-weighted score = species MAP weighted by the number of test images of each species.
 
 # %%
-w = test['species'].value_counts(normalize=True)
-summary = pd.DataFrame({v: {sp: results.get((v, sp), np.nan) for sp in ['hyena', 'leopard']} for v in ['v1'] + versions}).T
-summary['test-weighted'] = summary['hyena'] * w['hyena'] + summary['leopard'] * w['leopard']
-print(summary.round(4))
+if TRAIN:
+    w = test['species'].value_counts(normalize=True)
+    summary = pd.DataFrame({v: {sp: results.get((v, sp), np.nan) for sp in ['hyena', 'leopard']} for v in ['v1'] + versions}).T
+    summary['test-weighted'] = summary['hyena'] * w['hyena'] + summary['leopard'] * w['leopard']
+    print(summary.round(4))
 
 # %% [markdown]
 # ## 8. Fit on all training data and predict the test set
@@ -754,45 +772,44 @@ for sp in ['hyena', 'leopard']:
     for i, p in zip(test['id'][mt], v1_predict(L, sc, V1_T[sp])):
         rows.append((i, ' '.join(p)))
 SUBS['v1'] = write_sub(rows, 'submission_v1.csv')
-
-for ver in versions:
-    rows = []
-    for sp in ['hyena', 'leopard']:
-        Rs = VALR[(ver, sp)]; Ys = {s: VAL[(sp, s)]['y'] for s in VAL_SEEDS}
-        mi, mn, pv = fit_models([Rs[s] for s in VAL_SEEDS], [Ys[s] for s in VAL_SEEDS])
-        m, mt = (train['species'] == sp).values, (test['species'] == sp).values
-        Rt = retrieve(train[m].reset_index(drop=True), Xtr[m], test[mt].reset_index(drop=True), Xte[mt], sift=(ver == 'v3'))
-        if ver == 'v3':
-            p1 = predict_models(Rt, mi, mn)
-            i_t, j_t, X_t = pair_feats(Rt, *p1, test[mt].reset_index(drop=True), USE_SIFT)
-            w_t = fit_pair_model([PAIRS[sp][s] for s in VAL_SEEDS]).predict_proba(X_t)[:, 1]
-            Rt = stage2_from(Rt, *p1, i_t, j_t, w_t)
-            mi, mn, pv = fit_models([AUGS[sp][s] for s in VAL_SEEDS], [Ys[s] for s in VAL_SEEDS])
-            print(f'  test clusters ({sp}): {len(np.unique(Rt["lab"]))} groups for {len(Rt["lab"])} images')
-        _, p_raw = predict_models(Rt, mi, mn)
-        pi = em_prior(p_raw, pv)
-        shift = np.log(pi / (1 - pi)) - np.log(pv / (1 - pv))
-        PRIORS[(ver, sp)] = (pv, pi)
-        p_id, p_new = predict_models(Rt, mi, mn, prior_shift=shift)
-        Rt.pop('Q', None); TESTP[(ver, sp)] = dict(Rt=Rt, p_id=p_id, p_raw=p_raw, pv=pv, ids=test['id'][mt].values)
-        print(f'{ver} {sp}: new share in validation {pv:.3f}, estimated in test {pi:.3f}')
-        ranked = rank_labels(*pool(Rt, p_id, p_new, POOL[sp])) if ver == 'v3' else rank_labels(Rt, p_id, p_new)
-        for i, p in zip(test['id'][mt], ranked):
-            rows.append((i, ' '.join(p)))
-    SUBS[ver] = write_sub(rows, f'submission_{ver}.csv')
-
-best = max(['v1'] + versions, key=lambda v: summary.loc[v, 'test-weighted'])
-SUBS[best].to_csv(os.path.join(OUT_DIR, 'submission.csv'), index=False)
-print('submission.csv =', best)
 import pickle
-pickle.dump(TESTP, open(os.path.join(OUT_DIR, 'test_probs.pkl'), 'wb'))   # input of ensemble.py
-print('wrote test_probs.pkl (seed offset', SEED_OFFSET, '| LDA_BLEND', LDA_BLEND, '| PCA_DIM', PCA_DIM, '| LDA_SHRINK', LDA_SHRINK, ')')
 
-json.dump({'val': {f'{k[0]}_{k[1]}': v for k, v in results.items()},
-           'priors': {f'{k[0]}_{k[1]}': v for k, v in PRIORS.items()},
-           'v1_thresholds': V1_T, 'best': best, 'runtime_s': round(time.time() - t0)},
-          open(os.path.join(OUT_DIR, 'results.json'), 'w'), indent=2)
-print('total runtime', round(time.time() - t0), 's')
+if TRAIN:
+    for ver in versions:
+        rows = []
+        for sp in ['hyena', 'leopard']:
+            Rs = VALR[(ver, sp)]; Ys = {s: VAL[(sp, s)]['y'] for s in VAL_SEEDS}
+            mi, mn, pv = fit_models([Rs[s] for s in VAL_SEEDS], [Ys[s] for s in VAL_SEEDS])
+            m, mt = (train['species'] == sp).values, (test['species'] == sp).values
+            Rt = retrieve(train[m].reset_index(drop=True), Xtr[m], test[mt].reset_index(drop=True), Xte[mt], sift=(ver == 'v3'))
+            if ver == 'v3':
+                p1 = predict_models(Rt, mi, mn)
+                i_t, j_t, X_t = pair_feats(Rt, *p1, test[mt].reset_index(drop=True), USE_SIFT)
+                w_t = fit_pair_model([PAIRS[sp][s] for s in VAL_SEEDS]).predict_proba(X_t)[:, 1]
+                Rt = stage2_from(Rt, *p1, i_t, j_t, w_t)
+                mi, mn, pv = fit_models([AUGS[sp][s] for s in VAL_SEEDS], [Ys[s] for s in VAL_SEEDS])
+                print(f'  test clusters ({sp}): {len(np.unique(Rt["lab"]))} groups for {len(Rt["lab"])} images')
+            _, p_raw = predict_models(Rt, mi, mn)
+            pi = em_prior(p_raw, pv)
+            shift = np.log(pi / (1 - pi)) - np.log(pv / (1 - pv))
+            PRIORS[(ver, sp)] = (pv, pi)
+            p_id, p_new = predict_models(Rt, mi, mn, prior_shift=shift)
+            # artifact: everything the final averaging needs (candidate identities, test-image clusters, probabilities)
+            TESTP[(ver, sp)] = dict(names=Rt['names'], top=Rt['top'], lab=Rt.get('lab'), p_id=p_id, p_raw=p_raw, ids=test['id'][mt].values)
+            print(f'{ver} {sp}: new share in validation {pv:.3f}, estimated in test {pi:.3f}')
+            ranked = rank_labels(*pool(Rt, p_id, p_new, POOL[sp])) if ver == 'v3' else rank_labels(Rt, p_id, p_new)
+            for i, p in zip(test['id'][mt], ranked):
+                rows.append((i, ' '.join(p)))
+        SUBS[ver] = write_sub(rows, f'{RUN_NAME}_submission_{ver}.csv')   # this run alone
+
+    pickle.dump(TESTP, open(os.path.join(OUT_DIR, f'{RUN_NAME}_test_probs.pkl'), 'wb'))   # the run's artifact
+    print(f'wrote {RUN_NAME}_test_probs.pkl (seed offset', SEED_OFFSET, '| LDA_BLEND', LDA_BLEND, '| PCA_DIM', PCA_DIM, '| LDA_SHRINK', LDA_SHRINK, ')')
+
+    json.dump({'val': {f'{k[0]}_{k[1]}': v for k, v in results.items()},
+               'priors': {f'{k[0]}_{k[1]}': v for k, v in PRIORS.items()},
+               'v1_thresholds': V1_T, 'runtime_s': round(time.time() - t0)},
+              open(os.path.join(OUT_DIR, f'{RUN_NAME}_results.json'), 'w'), indent=2)
+    print('total runtime', round(time.time() - t0), 's')
 
 # %% [markdown]
 # ## 9. Error analysis (for the report)
@@ -800,18 +817,84 @@ print('total runtime', round(time.time() - t0), 's')
 # "predicted new first" and "truly new".
 
 # %%
-ver = versions[-1]
-for sp in ['hyena', 'leopard']:
-    preds, ys_, vps = [], [], []
-    for s in VAL_SEEDS:
-        R_, (p_id, p_new) = OOF[(ver, sp)][s]
-        preds.append(rank_labels(*pool(R_, p_id, p_new, POOL[sp])) if ver == 'v3' else rank_labels(R_, p_id, p_new))
-        ys_.append(VAL[(sp, s)]['y']); vps.append(VAL[(sp, s)]['qry']['viewpoint'].values)
-    pred, y, vp = np.vstack(preds), np.concatenate(ys_), np.concatenate(vps)
-    isnew = y == 'new_individual'; first_new = pred[:, 0] == 'new_individual'
-    print(f'--- {sp} ({ver}), all validation splits ---')
-    print(f'  MAP known queries {map5(pred[~isnew], y[~isnew]):.4f} | MAP new queries {map5(pred[isnew], y[isnew]):.4f}')
-    print(f'  truly new & predicted new first: {np.mean(first_new[isnew]):.3f} | known but predicted new first: {np.mean(first_new[~isnew]):.3f}')
-    print(f'  known top-1 acc {np.mean(pred[~isnew, 0] == y[~isnew]):.3f} | known in top-5 {np.mean((pred[~isnew] == y[~isnew, None]).any(1)):.3f}')
-    by_vp = pd.Series([map5(pred[i:i+1], y[i:i+1]) for i in range(len(y))]).groupby(vp).agg(['mean', 'count'])
-    print('  MAP by viewpoint:\n', by_vp.sort_values('count', ascending=False).round(3).to_string())
+if TRAIN:
+    ver = versions[-1]
+    for sp in ['hyena', 'leopard']:
+        preds, ys_, vps = [], [], []
+        for s in VAL_SEEDS:
+            R_, (p_id, p_new) = OOF[(ver, sp)][s]
+            preds.append(rank_labels(*pool(R_, p_id, p_new, POOL[sp])) if ver == 'v3' else rank_labels(R_, p_id, p_new))
+            ys_.append(VAL[(sp, s)]['y']); vps.append(VAL[(sp, s)]['qry']['viewpoint'].values)
+        pred, y, vp = np.vstack(preds), np.concatenate(ys_), np.concatenate(vps)
+        isnew = y == 'new_individual'; first_new = pred[:, 0] == 'new_individual'
+        print(f'--- {sp} ({ver}), all validation splits ---')
+        print(f'  MAP known queries {map5(pred[~isnew], y[~isnew]):.4f} | MAP new queries {map5(pred[isnew], y[isnew]):.4f}')
+        print(f'  truly new & predicted new first: {np.mean(first_new[isnew]):.3f} | known but predicted new first: {np.mean(first_new[~isnew]):.3f}')
+        print(f'  known top-1 acc {np.mean(pred[~isnew, 0] == y[~isnew]):.3f} | known in top-5 {np.mean((pred[~isnew] == y[~isnew, None]).any(1)):.3f}')
+        by_vp = pd.Series([map5(pred[i:i+1], y[i:i+1]) for i in range(len(y))]).groupby(vp).agg(['mean', 'count'])
+        print('  MAP by viewpoint:\n', by_vp.sort_values('count', ascending=False).round(3).to_string())
+
+# %% [markdown]
+# ## 10. Final v2 and v3: average of the six runs
+# Each run's artifact (`<run>_test_probs.pkl`) holds, per version and species, the candidate identities, the
+# test-image clusters (v3) and the probabilities that the trained run produced for the test set. The final models
+# average the six runs: identity probabilities on the full identity matrix, p(new) on the logit scale. For v3 each test
+# image is then blended with its test-image cluster (pooling weight 0.5 for leopards, none for hyenas), and p(new) is
+# shifted so that the share of test images answered `new_individual` first matches `FINAL_SHARE`
+# (tuned on the public leaderboard; see the submission log in the README).
+
+# %%
+import pickle
+POOL_FINAL = {'hyena': float(os.environ.get('POOL_HYENA', 1.0)), 'leopard': 0.5}
+
+def load_artifact(run):
+    name = f'{run}_test_probs.pkl'
+    if os.path.exists(os.path.join(OUT_DIR, name)):          # trained in this session
+        return pickle.load(open(os.path.join(OUT_DIR, name), 'rb'))
+    path = find(name, required=False)                        # artifacts/ folder of the repo or an attached Kaggle dataset
+    return pickle.load(open(path, 'rb')) if path else None
+
+def final_ranking(d, P, L, sp, ver, shift):
+    alpha = POOL_FINAL[sp] if ver == 'v3' else 1.0
+    lab = d['lab'] if d.get('lab') is not None else np.arange(len(L))
+    K = d['top'].shape[1]
+    top = np.argsort(-P, 1)[:, :K]
+    p_new = 1 / (1 + np.exp(-(L + shift)))
+    Pt = np.zeros_like(P); np.put_along_axis(Pt, top, np.take_along_axis(P, top, 1), 1)
+    Pm = pd.DataFrame(Pt).groupby(lab).transform('mean').values; pm = pd.Series(p_new).groupby(lab).transform('mean').values
+    PP = alpha * Pt + (1 - alpha) * Pm; top2 = np.argsort(-PP, 1)[:, :K]; q = alpha * p_new + (1 - alpha) * pm
+    PC = np.c_[np.take_along_axis(PP, top2, 1), q]
+    labs = np.c_[d['names'][top2], np.full((len(q), 1), 'new_individual', object)]
+    return np.take_along_axis(labs, np.argsort(-PC, 1)[:, :5], 1)
+
+arts = {r: load_artifact(r) for r in FINAL_RUNS}
+missing = [r for r, a in arts.items() if a is None]
+if missing:
+    print('artifacts missing for runs', missing, '-> final v2 / v3 not built (train these runs with TRAIN = True first)')
+else:
+    for ver in ['v2', 'v3']:
+        rows = []
+        for sp in ['hyena', 'leopard']:
+            ds = [arts[r][(ver, sp)] for r in FINAL_RUNS]; d0 = ds[0]
+            for d in ds[1:]:   # every run uses the full training set as gallery, so identities and test images line up
+                assert (d['names'] == d0['names']).all() and (d['ids'] == d0['ids']).all()
+            def full(d):
+                M = np.zeros((len(d['top']), len(d['names']))); np.put_along_axis(M, d['top'], d['p_id'], 1); return M
+            P = sum(full(d) for d in ds) / len(ds)
+            L = sum(np.log(np.clip(d['p_raw'], 1e-5, 1 - 1e-5) / (1 - np.clip(d['p_raw'], 1e-5, 1 - 1e-5))) for d in ds) / len(ds)
+            lo, hi = -8.0, 4.0
+            for _ in range(40):   # binary search for the shift that gives the chosen share of new-first answers
+                mid = (lo + hi) / 2
+                if (final_ranking(d0, P, L, sp, ver, mid)[:, 0] == 'new_individual').mean() > FINAL_SHARE[sp]: hi = mid
+                else: lo = mid
+            pred = final_ranking(d0, P, L, sp, ver, lo)
+            print(f'{ver} {sp}: {len(ds)} runs averaged, new-first share {(pred[:, 0] == "new_individual").mean():.3f}')
+            rows += [(i, ' '.join(r)) for i, r in zip(d0['ids'], pred)]
+        SUBS[ver] = write_sub(rows, f'submission_{ver}.csv')
+    SUBS['v3'].to_csv(os.path.join(OUT_DIR, 'submission.csv'), index=False)
+    print('submission.csv = v3 (six-run average)')
+    ref = 'submissions/kaggle_history/sub-29.csv'
+    if os.path.exists(ref):
+        same = open(os.path.join(OUT_DIR, 'submission_v3.csv')).read() == open(ref).read()
+        print('v3 identical to Kaggle submission sub-29:', same)
+print('total runtime', round(time.time() - t0), 's')

@@ -10,34 +10,43 @@ keypoints), or predict `new_individual`. Metric: MAP@5.
 
 | File | What it is |
 |---|---|
-| `wildlife_reid.ipynb` | The full notebook. It builds the three model versions and writes `submission_v1.csv`, `submission_v2.csv`, `submission_v3.csv` and `submission.csv` (the best by validation). |
+| `wildlife_reid.ipynb` | The full notebook. It writes the CSVs of the three model versions (`submission_v1.csv`, `submission_v2.csv`, `submission_v3.csv`) and `submission.csv` (= v3, our best Kaggle submission sub-29). |
 | `wildlife_reid.py` | The same code as a plain script (cells separated by `# %%`). |
-| `ensemble.py` | Averages several runs of the notebook (their `test_probs.pkl`) into one submission and sets the share of `new_individual` first guesses. Used from sub-21 on. |
-| `REPRODUCE.md` | Settings of every run and the exact `ensemble.py` command behind each submission from sub-21 on. |
-| `submissions/` | CSVs produced by the current notebook (v1, v2, v3). `kaggle_history/` keeps the exact file of every Kaggle submission. |
+| `artifacts/` | The saved output of each of the six trained runs behind the final v2 / v3 (`<run>_test_probs.pkl`: candidate identities, test-image clusters and test probabilities). |
+| `submissions/` | CSVs produced by the notebook. `kaggle_history/` keeps the exact file of every Kaggle submission. |
 | `previous_submissions/` | Kaggle submissions #1 to #3: each teammate adds their own code and CSV here from their own account. |
 | `results/` | `results.json` and the log of each run (validation scores, estimated share of new animals in test). |
 
 ## How to run
 
-**On Kaggle (recommended):** open the competition, go to **Code > New Notebook**, use **File > Import Notebook** to
-upload `wildlife_reid.ipynb`, check that the competition data is attached under *Input*, then click **Run All**. It takes about 60–90
-minutes on CPU, and the CSVs appear under *Output*.
+The notebook has two modes (cell 2):
+
+* **`TRAIN = False` (default, under a minute):** computes v1 and builds the final v2 and v3 from the six saved run
+  artifacts in `artifacts/`. `submission_v3.csv` is identical to Kaggle submission sub-29.
+* **`TRAIN = True`:** trains one run from scratch (`RUN_NAME` = `A0`, `A24`, `A48`, `B0`, `B24` or `B48`; letter = setting,
+  number = validation seed offset) and saves its artifact `<run>_test_probs.pkl` to the output folder. About 40-90
+  minutes per run on CPU. Training all six runs and then running with `TRAIN = False` reproduces the final files.
+
+Settings can also be given as environment variables (`TRAIN=1 RUN_NAME=B24 ...`).
+
+**On Kaggle:** Code > New Notebook, File > Import Notebook (`wildlife_reid.ipynb`), attach the competition data under
+*Input* (for the fast mode also a dataset with the `artifacts/` files), then Save Version > Save & Run All. The CSVs
+appear under *Output*.
 
 **Locally:** put the competition files in a folder (keep `sift_features_train.npz` and `sift_features_test.npz`, which
-can be either real `.npz` files or folders of `.npy` files), then run
-`DATA_DIR=/path/to/folder python wildlife_reid.py`.
-Requires numpy, pandas, scikit-learn, scipy, opencv-python and joblib.
+can be either real `.npz` files or folders of `.npy` files) and run `DATA_DIR=/path/to/folder python wildlife_reid.py`
+from the repository folder. Requires numpy, pandas, scikit-learn, scipy and opencv-python (lightgbm only for the
+`RERANKER=lgbm` run of sub-27).
 
 ## Model versions
 
 Validation MAP@5 is test-weighted over both species. It uses the validation design below, with cross-fitting folds grouped by sighting.
 
-| Version | Method | Validation MAP@5 |
+| Version | Method | Validation MAP@5 (one run) |
 |---|---|---|
 | v1 | Cosine kNN on L2-normalised descriptors; identity score = best image; one `new_individual` threshold per species | 0.771 |
-| v2 | Power-norm + centering blended with a shrinkage-LDA projection; query expansion over similar test images; candidate list = 12 best identities + 6 best opposite-flank identities; re-ranker (gradient boosting + logistic regression) for each candidate and for "new". Features: several similarity views, side-aware similarities, linear-SVM identity scores, soft-kNN and reciprocal rank, identity compactness, image-quality signals. EM correction for the share of new animals in test | 0.851 |
-| v3 | v2 + SIFT matching (RootSIFT, ratio test, RANSAC) as features. Second stage: neighbour features, the stage-1 identity confidence, and clustering of test images into same-animal groups by a learned pair model | 0.873 |
+| v2 | Power-norm + centering; viewpoint nuisance projection (40 directions removed); blend with a shrinkage-LDA projection (weight 0.4); query expansion over similar test images; candidate list = 12 best identities + 6 best opposite-flank identities (opposite-flank similarities without LDA); re-ranker (gradient boosting + logistic regression) for each candidate and for "new". Features: several similarity views, side-aware similarities, linear-SVM identity scores, soft-kNN and reciprocal rank, identity compactness, image-quality signals. EM correction for the share of new animals in test. Final v2 = average of six runs | 0.855 |
+| v3 | v2 + SIFT matching (RootSIFT, ratio test, RANSAC) as features. Second stage: neighbour features, the stage-1 identity confidence, and clustering of test images into same-animal groups by a learned pair model. Final v3 = average of six runs (two descriptor settings x three validation seed sets) with the share of new-first answers tuned on the leaderboard = sub-29, public LB 0.87080 | 0.879 |
 
 ## Validation design (important)
 
@@ -63,6 +72,26 @@ ablation under this scheme confirmed that every feature group helps except the v
 Only the provided features are used; the image folders are never opened. Only methods on the allowed list are used: PCA, LDA,
 kNN retrieval, logistic regression, linear SVM, gradient boosting (scikit-learn HistGradientBoosting), hierarchical clustering, SIFT matching with ratio test and RANSAC, and kNN graph propagation. No pre-trained
 models, no deep-learning frameworks, no external data.
+
+## Runs behind sub-21 to sub-30
+
+From sub-21 on, each submission averages several runs of the notebook (section 10 of the notebook). Run settings
+(environment variables of `TRAIN = True` runs; `SEED_OFFSET` 0 / 24 / 48 = three independent sets of 24 validation splits):
+
+| Runs | Settings | Used in |
+|---|---|---|
+| A0, A24, A48 | defaults: `LDA_BLEND=0.4`, `PCA_DIM=384`, `LDA_SHRINK=auto`, `NAP_K=40` | sub-21, 23-30 |
+| B0, B24, B48 | `PCA_DIM=512 LDA_SHRINK=0.2` | sub-21, 22, 24-30 |
+| C0, C24, C48 | `PCA_DIM=768 LDA_SHRINK=0.1` | sub-26-28 |
+| D0, D24, D48 | `LDA_BLEND=0.3 NAP_K=60` | sub-26-28 |
+| E0 | `PCA_DIM=512 LDA_SHRINK=0.2 DESC_POW=0.4` | sub-27 |
+| F0 | `RERANKER=lgbm` | sub-27 |
+| G0, G24, G48 | `LDA_BLEND=0.7 XVIEW_PLAIN=0` (the sub-15 setting) | sub-24, 25 |
+| H0 | `LDA_BLEND=0.7` | sub-24, 25 |
+
+Share of test images answered `new_individual` first (`SHARE_HYENA`, `SHARE_LEOPARD`): 0.3805 / 0.3865 for sub-21 to
+sub-28, 0.3805 / 0.405 for sub-29, 0.3805 / 0.425 for sub-30. sub-28 also pools hyena images within their test-image
+cluster (`POOL_HYENA=0.5`). Only the artifacts of the six final runs (A and B) are stored in `artifacts/`.
 
 ## Submission log
 

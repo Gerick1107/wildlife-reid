@@ -24,7 +24,7 @@ The notebook has two modes (cell 2):
 * **`TRAIN = False` (default, under a minute):** computes v1 and builds the final v2 and v3 from the six saved run
   artifacts in `artifacts/`. `submission_v3.csv` is identical to Kaggle submission sub-29.
 * **`TRAIN = True`:** trains one run from scratch (`RUN_NAME` = `A0`, `A24`, `A48`, `B0`, `B24` or `B48`; letter = setting,
-  number = validation seed offset) and saves its artifact `<run>_test_probs.npz` to the output folder. About 40-90
+  number = validation seed offset) and saves its artifact `<run>_test_probs.npz` and its fitted models `<run>_models.pkl` (re-rankers, same-animal pair model, thresholds) to the output folder. About 40-90
   minutes per run on CPU. Training all six runs and then running with `TRAIN = False` reproduces the final files.
 
 Settings can also be given as environment variables (`TRAIN=1 RUN_NAME=B24 ...`).

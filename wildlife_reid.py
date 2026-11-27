@@ -22,8 +22,8 @@
 # **Two modes.**
 # * `TRAIN = False` (default, a few minutes): computes v1, then builds v2 and v3 from the six saved run artifacts
 #   (`artifacts/<run>_test_probs.npz`, the test probabilities each trained run produced).
-# * `TRAIN = True` (40-90 minutes per run): trains one run (`RUN_NAME`, e.g. `B24`) from scratch and saves its artifact to
-#   the output folder. Training all six runs and then running with `TRAIN = False` reproduces the final files.
+# * `TRAIN = True` (40-90 minutes per run): trains one run (`RUN_NAME`, e.g. `B24`) from scratch and saves its artifact and its fitted
+#   models to the output folder. Training all six runs and then running with `TRAIN = False` reproduces the final files.
 
 # %%
 import os, time, json, warnings
@@ -763,7 +763,7 @@ def write_sub(rows, name):
     print('wrote', name, sub.shape)
     return sub
 
-SUBS, PRIORS, TESTP = {}, {}, {}
+SUBS, PRIORS, TESTP, MODELS = {}, {}, {}, {}
 
 def save_artifact(testp, path):
     """Run artifact as a plain .npz (readable with any numpy / pandas version): per version and species the candidate
@@ -802,14 +802,18 @@ if TRAIN:
         for sp in ['hyena', 'leopard']:
             Rs = VALR[(ver, sp)]; Ys = {s: VAL[(sp, s)]['y'] for s in VAL_SEEDS}
             mi, mn, pv = fit_models([Rs[s] for s in VAL_SEEDS], [Ys[s] for s in VAL_SEEDS])
+            MODELS[(ver, sp)] = {'stage1_identity_model': mi, 'stage1_new_model': mn, 'val_new_share': pv}
             m, mt = (train['species'] == sp).values, (test['species'] == sp).values
             Rt = retrieve(train[m].reset_index(drop=True), Xtr[m], test[mt].reset_index(drop=True), Xte[mt], sift=(ver == 'v3'))
             if ver == 'v3':
                 p1 = predict_models(Rt, mi, mn)
                 i_t, j_t, X_t = pair_feats(Rt, *p1, test[mt].reset_index(drop=True), USE_SIFT)
-                w_t = fit_pair_model([PAIRS[sp][s] for s in VAL_SEEDS]).predict_proba(X_t)[:, 1]
+                pair_model = fit_pair_model([PAIRS[sp][s] for s in VAL_SEEDS])
+                w_t = pair_model.predict_proba(X_t)[:, 1]
                 Rt = stage2_from(Rt, *p1, i_t, j_t, w_t)
                 mi, mn, pv = fit_models([AUGS[sp][s] for s in VAL_SEEDS], [Ys[s] for s in VAL_SEEDS])
+                MODELS[(ver, sp)].update({'same_animal_pair_model': pair_model, 'stage2_identity_model': mi, 'stage2_new_model': mn,
+                                          'val_new_share': pv, 'cluster_pooling_alpha': POOL[sp]})
                 print(f'  test clusters ({sp}): {len(np.unique(Rt["lab"]))} groups for {len(Rt["lab"])} images')
             _, p_raw = predict_models(Rt, mi, mn)
             pi = em_prior(p_raw, pv)
@@ -826,6 +830,14 @@ if TRAIN:
         SUBS[ver] = write_sub(rows, f'{RUN_NAME}_submission_{ver}.csv')   # this run alone
 
     save_artifact(TESTP, os.path.join(OUT_DIR, f'{RUN_NAME}_test_probs.npz'))   # the run's artifact
+    # the fitted models of this run (gradient boosting + logistic regression re-rankers, pair model) and its settings.
+    # The descriptor projection (power-norm, viewpoint projection, PCA, LDA) is refitted on the training gallery by
+    # retrieve() with the same code at inference, so it is deterministic and not stored separately.
+    MODELS['v1_thresholds'] = V1_T
+    MODELS['settings'] = dict(RUN_NAME=RUN_NAME, SEED_OFFSET=SEED_OFFSET, LDA_BLEND=LDA_BLEND, PCA_DIM=PCA_DIM, LDA_SHRINK=LDA_SHRINK,
+                              NAP_K=NAP_K, DESC_POW=DESC_POW, XVIEW_PLAIN=XVIEW_PLAIN, RERANKER=RERANKER)
+    pickle.dump(MODELS, open(os.path.join(OUT_DIR, f'{RUN_NAME}_models.pkl'), 'wb'))
+    print(f'wrote {RUN_NAME}_models.pkl (fitted models of this run)')
     print(f'wrote {RUN_NAME}_test_probs.npz (seed offset', SEED_OFFSET, '| LDA_BLEND', LDA_BLEND, '| PCA_DIM', PCA_DIM, '| LDA_SHRINK', LDA_SHRINK, ')')
 
     json.dump({'val': {f'{k[0]}_{k[1]}': v for k, v in results.items()},

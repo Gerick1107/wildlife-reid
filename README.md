@@ -94,6 +94,13 @@ the three models inside the final notebook.
 | `sub-21` | 2026-11-26 | Average of six runs: three of the sub-20 setup (LDA weight 0.4, opposite-flank features without LDA) and three of the same with PCA 512 and LDA shrinkage 0.2, at sub-15's share of new-first answers | `submissions/kaggle_history/sub-21.csv` | 0.87019 |
 | `sub-22` | 2026-11-26 | The three PCA 512 / shrinkage 0.2 runs of sub-21 alone: worse | `submissions/kaggle_history/sub-22.csv` | 0.86133 |
 | `sub-23` | 2026-11-26 | The three sub-20-setup runs of sub-21 alone: worse, so the gain of sub-21 comes from averaging the two settings | `submissions/kaggle_history/sub-23.csv` | 0.86618 |
+| `sub-24` | 2026-11-26 | sub-21's six runs + the three sub-15 runs + one LDA-0.7 run with opposite-flank features without LDA, all ten at equal weight, sub-15's share of new-first answers | `submissions/kaggle_history/sub-24.csv` | 0.86850 |
+| `sub-25` | 2026-11-26 | The same ten runs with the four LDA-0.7 runs at half weight: about equal to sub-21, so the old LDA-0.7 setting does not add to the average | `submissions/kaggle_history/sub-25.csv` | 0.87013 |
+| `sub-26` | 2026-11-27 | Four descriptor settings x three runs (LDA 0.4 setup; + PCA 512 / shrinkage 0.2; + PCA 768 / shrinkage 0.1; LDA 0.3 + 60 viewpoint directions), sub-15's share of new-first answers | `submissions/kaggle_history/sub-26.csv` | 0.86826 |
+| `sub-27` | 2026-11-27 | sub-26 + a power-0.4 run + a LightGBM re-ranker run | `submissions/kaggle_history/sub-27.csv` | 0.86753 |
+| `sub-28` | 2026-11-27 | sub-26 with hyena test images also pooled within their test-image cluster | `submissions/kaggle_history/sub-28.csv` | 0.86846 |
+| `sub-29` | 2026-11-27 | sub-21 with the leopard share of new-first answers raised from 0.386 to 0.405 (29 leopard images now get new_individual first); hyena rows unchanged | `submissions/kaggle_history/sub-29.csv` | 0.87080 |
+| `sub-30` | 2026-11-27 | sub-29 with the leopard share of new-first answers raised further to 0.424 (31 more leopard images): overshoots, so about 0.405 is the leopard optimum | `submissions/kaggle_history/sub-30.csv` | 0.86817 |
 
 Lessons from sub-01 to sub-03: a random image hold-out overestimated the leaderboard score by about 0.10, and PCA whitening hurt.
 This led to the validation design described above.

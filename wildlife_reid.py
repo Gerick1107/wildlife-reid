@@ -27,7 +27,8 @@ from sklearn.ensemble import HistGradientBoostingClassifier
 warnings.filterwarnings('ignore')
 
 SEED = 42
-VAL_SEEDS = list(range(24))      # random validation splits (more = more training data for the re-ranker)
+SEED_OFFSET = int(os.environ.get('SEED_OFFSET', 0))   # runs of the final ensemble use 0, 24 and 48
+VAL_SEEDS = list(range(SEED_OFFSET, SEED_OFFSET + 24))   # random validation splits (more = more training data for the re-ranker)
 # Validation split settings: fraction of identities held out as "new", fraction of a known identity's images held out,
 # cap on images per identity, and `mix` = share of known identities whose held-out images form one "encounter"
 # (a seed image plus its nearest images of the same animal) instead of random images. mix=1 reproduced the friends'
@@ -39,11 +40,18 @@ SPLIT_CFG = {
     'hyena':   dict(new_frac=0.20, qfrac=0.30, cap=None, mix=1.0, qkeep=0.55),
     'leopard': dict(new_frac=0.25, qfrac=0.30, cap=20, mix=0.8, qkeep=0.55),
 }
-LDA_BLEND = 0.7      # weight of the LDA similarity in the blended similarity
-PCA_DIM = 384        # PCA dimension before LDA
+LDA_BLEND = float(os.environ.get('LDA_BLEND', 0.4))   # weight of the LDA similarity in the blended similarity (0.7 until sub-19)
+NAP_K = int(os.environ.get('NAP_K', 40))   # viewpoint directions removed from the descriptor (nuisance attribute projection); 0 = off
+DESC_POW = float(os.environ.get('DESC_POW', 0.5))   # power normalisation of the descriptor (0.5 = signed square root)
+NAP_SIGHT_K = {}     # sighting directions removed per species (tested: hurts in the full pipeline, so off)
+PCA_DIM = int(os.environ.get('PCA_DIM', 384))        # PCA dimension before LDA
+LDA_SHRINK = os.environ.get('LDA_SHRINK', 'auto')   # LDA covariance shrinkage ('auto' = Ledoit-Wolf, or a number)
+LDA_SHRINK = LDA_SHRINK if LDA_SHRINK == 'auto' else float(LDA_SHRINK)
 CENTROID_W = 0.15    # weight of identity-centroid similarity
 KC = 12              # candidate identities per query passed to the re-ranker (by similarity)
 KX = 6               # extra candidates from the side-normalised opposite-flank ranking
+XVIEW_PLAIN = os.environ.get('XVIEW_PLAIN', '1') == '1'   # opposite-flank similarities from the viewpoint-projected descriptor without LDA (LDA hurts cross-flank matching; off until sub-19)
+RERANKER = os.environ.get('RERANKER', 'hgb')   # gradient boosting inside the re-ranker: 'hgb' (scikit-learn) or 'lgbm' (LightGBM, used in one run of sub-27)
 RICH_FEATS = True    # extra similarity views and relative-to-best features for the re-ranker
 CLF_FEATS = True     # identity classifier (linear SVM) scores as re-ranker features
 RECIP_FEATS = True   # soft-kNN identity probabilities and reciprocal-rank features
@@ -201,12 +209,51 @@ SIDE = {'left': 1, 'frontleft': 1, 'backleft': 1, 'right': -1, 'frontright': -1,
 def side_of(v):
     return np.array([SIDE.get(x, 0) for x in v], np.int8)
 
-def embed(Xg, yg, Xq):
-    pg, pq = pw(Xg), pw(Xq); mu = pg.mean(0)
+NAP_GROUPS = {'left': 'L', 'frontleft': 'L', 'backleft': 'L', 'right': 'R', 'frontright': 'R', 'backright': 'R',
+              'front': 'F', 'back': 'B'}
+def nap_directions(C, y, v, k):
+    """Nuisance attribute projection: directions along which the SAME animal's descriptor moves when only the
+    viewpoint changes (differences between an animal's per-viewpoint mean descriptors), estimated on gallery animals."""
+    g = np.array([NAP_GROUPS.get(x, '') for x in v], object)
+    diffs = []
+    for ident, idx in pd.Series(np.arange(len(y))).groupby(y).indices.items():
+        means = [C[idx[g[idx] == gg]].mean(0) for gg in sorted(set(g[idx])) if gg]
+        diffs += [means[a] - means[b] for a in range(len(means)) for b in range(a + 1, len(means))]
+    if len(diffs) < 2:
+        return None
+    return np.linalg.svd(np.array(diffs), full_matrices=False)[2][:min(k, len(diffs))]
+
+def sighting_directions(C, y, v, sights, k):
+    """Directions along which the SAME animal's descriptor moves between sightings of the same flank
+    (light, season, background), estimated on gallery animals."""
+    g = np.array([NAP_GROUPS.get(x, '') for x in v], object)
+    diffs = []
+    for ident, idx in pd.Series(np.arange(len(y))).groupby(y).indices.items():
+        for gg in set(g[idx]):
+            if not gg:
+                continue
+            sub = idx[g[idx] == gg]
+            means = [C[sub[sights[sub] == s_]].mean(0) for s_ in sorted(set(sights[sub]))]
+            diffs += [means[a] - means[b] for a in range(len(means)) for b in range(a + 1, len(means))]
+    if len(diffs) < 2:
+        return None
+    return np.linalg.svd(np.array(diffs), full_matrices=False)[2][:min(k, len(diffs))]
+
+def embed(Xg, yg, Xq, vg=None, gids=None, species=None):
+    pg, pq = np.sign(Xg) * np.abs(Xg) ** DESC_POW, np.sign(Xq) * np.abs(Xq) ** DESC_POW; mu = pg.mean(0)
     cg, cq = l2n(pg - mu), l2n(pq - mu)
+    if NAP_K and vg is not None:
+        dirs = [nap_directions(cg, yg, vg, NAP_K)]
+        ks = NAP_SIGHT_K.get(species, 0)
+        if ks and gids is not None:
+            dirs.append(sighting_directions(cg, yg, vg, np.array([SIGHT[i] for i in gids], object), ks))
+        dirs = [d for d in dirs if d is not None]
+        if dirs:   # remove viewpoint and sighting directions, so the same animal matches across flanks and sightings
+            Pn = np.linalg.qr(np.vstack(dirs).T)[0].T
+            cg, cq = l2n(cg - (cg @ Pn.T) @ Pn), l2n(cq - (cq @ Pn.T) @ Pn)
     cnt = pd.Series(yg).value_counts(); keep = np.isin(yg, cnt[cnt >= 2].index)
     pca = PCA(min(PCA_DIM, len(cg) - 1), random_state=SEED).fit(cg)
-    lda = LinearDiscriminantAnalysis(solver='eigen', shrinkage='auto').fit(pca.transform(cg[keep]), yg[keep])
+    lda = LinearDiscriminantAnalysis(solver='eigen', shrinkage=LDA_SHRINK).fit(pca.transform(cg[keep]), yg[keep])
     lg, lq = l2n(lda.transform(pca.transform(cg))), l2n(lda.transform(pca.transform(cq)))
     b = LDA_BLEND
     parts = dict(c=(cg, cq), l=(lg, lq))
@@ -215,11 +262,16 @@ def embed(Xg, yg, Xq):
 def retrieve(gal, Xg, qry, Xq, sift=False):
     """gal/qry: DataFrames (id, viewpoint, [identity]). Returns dict with candidates and features."""
     yg = gal['identity'].to_numpy(object); vg = gal['viewpoint'].to_numpy(object); vq = qry['viewpoint'].to_numpy(object)
-    G, Q, parts = embed(Xg, yg, Xq)
+    G, Q, parts = embed(Xg, yg, Xq, vg, gal['id'].to_numpy(object), gal['species'].iloc[0])
     # query expansion: photos from the same sighting are pooled, so a poor photo borrows from better ones
     A = Q @ Q.T; np.fill_diagonal(A, 0); A = np.where(A > QE_TAU, A, 0); deg = A.sum(1, keepdims=True)
     Q = l2n(Q + QE_W * (A @ Q) / (deg + 1e-6) * (deg > 0))
     S = Q @ G.T
+    if XVIEW_PLAIN:   # same query expansion applied to the plain projected descriptor, used for opposite-flank matching
+        cq_ = parts['c'][1]; cq_ = l2n(cq_ + QE_W * (A @ cq_) / (deg + 1e-6) * (deg > 0))
+        Sx = cq_ @ parts['c'][0].T
+    else:
+        Sx = S
     Sqq = Q @ Q.T; np.fill_diagonal(Sqq, -9)
     order, starts, names, col = id_layout(yg)
     Smax = np.maximum.reduceat(S[:, order], starts, axis=1)
@@ -234,12 +286,12 @@ def retrieve(gal, Xg, qry, Xq, sift=False):
     opp = (sq[:, None] * sg[None, :]) == -1
     n_same = np.add.reduceat(same[:, order].astype(np.float32), starts, axis=1)
     Smax_same = np.maximum.reduceat(np.where(same, S, -1.0)[:, order], starts, axis=1)
-    Smax_opp = np.maximum.reduceat(np.where(opp, S, -1.0)[:, order], starts, axis=1)
-    def zrow(Sm, mask):     # z-score of an identity's best similarity among the query's similarities in that side group
+    Smax_opp = np.maximum.reduceat(np.where(opp, Sx, -1.0)[:, order], starts, axis=1)
+    def zrow(Sm, mask, S=S):     # z-score of an identity's best similarity among the query's similarities in that side group
         cnt = mask.sum(1, keepdims=True) + 1e-6; mu = (S * mask).sum(1, keepdims=True) / cnt
         sd = np.sqrt(((S - mu) ** 2 * mask).sum(1, keepdims=True) / cnt) + 1e-6
         return np.where(Sm > -1, (Sm - mu) / sd, -5.0)
-    Z_same, Z_opp = zrow(Smax_same, same), zrow(Smax_opp, opp)
+    Z_same, Z_opp = zrow(Smax_same, same), zrow(Smax_opp, opp, Sx)
     # cross-flank evidence only matters for animals that have no photo of the query's flank
     Z_opp_ns = np.where(n_same == 0, Z_opp, -5.0)
     nimg = np.bincount(col, minlength=len(names))
@@ -493,8 +545,13 @@ class Blend:
     """Average of gradient boosting and logistic regression probabilities."""
     def fit(self, X, y):
         self.lr = make_pipeline(StandardScaler(), LogisticRegression(C=1.0, max_iter=5000)).fit(X, y)
-        self.gb = HistGradientBoostingClassifier(max_iter=GB_ITERS, learning_rate=0.05, max_leaf_nodes=GB_LEAVES, min_samples_leaf=40,
-                                                 l2_regularization=1.0, random_state=SEED).fit(X, y)
+        if RERANKER == 'lgbm':
+            from lightgbm import LGBMClassifier
+            self.gb = LGBMClassifier(n_estimators=GB_ITERS, learning_rate=0.05, num_leaves=GB_LEAVES, min_child_samples=40, reg_lambda=1.0,
+                                     subsample=0.8, subsample_freq=1, colsample_bytree=0.8, random_state=SEED, n_jobs=N_JOBS, verbose=-1).fit(X, y)
+        else:
+            self.gb = HistGradientBoostingClassifier(max_iter=GB_ITERS, learning_rate=0.05, max_leaf_nodes=GB_LEAVES, min_samples_leaf=40,
+                                                     l2_regularization=1.0, random_state=SEED).fit(X, y)
         return self
     def predict_proba(self, X):
         return HGB_W * self.gb.predict_proba(X) + (1 - HGB_W) * self.lr.predict_proba(X)
@@ -688,7 +745,7 @@ def write_sub(rows, name):
     print('wrote', name, sub.shape)
     return sub
 
-SUBS, PRIORS = {}, {}
+SUBS, PRIORS, TESTP = {}, {}, {}
 # v1
 rows = []
 for sp in ['hyena', 'leopard']:
@@ -717,6 +774,7 @@ for ver in versions:
         shift = np.log(pi / (1 - pi)) - np.log(pv / (1 - pv))
         PRIORS[(ver, sp)] = (pv, pi)
         p_id, p_new = predict_models(Rt, mi, mn, prior_shift=shift)
+        Rt.pop('Q', None); TESTP[(ver, sp)] = dict(Rt=Rt, p_id=p_id, p_raw=p_raw, pv=pv, ids=test['id'][mt].values)
         print(f'{ver} {sp}: new share in validation {pv:.3f}, estimated in test {pi:.3f}')
         ranked = rank_labels(*pool(Rt, p_id, p_new, POOL[sp])) if ver == 'v3' else rank_labels(Rt, p_id, p_new)
         for i, p in zip(test['id'][mt], ranked):
@@ -726,6 +784,9 @@ for ver in versions:
 best = max(['v1'] + versions, key=lambda v: summary.loc[v, 'test-weighted'])
 SUBS[best].to_csv(os.path.join(OUT_DIR, 'submission.csv'), index=False)
 print('submission.csv =', best)
+import pickle
+pickle.dump(TESTP, open(os.path.join(OUT_DIR, 'test_probs.pkl'), 'wb'))   # input of ensemble.py
+print('wrote test_probs.pkl (seed offset', SEED_OFFSET, '| LDA_BLEND', LDA_BLEND, '| PCA_DIM', PCA_DIM, '| LDA_SHRINK', LDA_SHRINK, ')')
 
 json.dump({'val': {f'{k[0]}_{k[1]}': v for k, v in results.items()},
            'priors': {f'{k[0]}_{k[1]}': v for k, v in PRIORS.items()},

@@ -12,6 +12,8 @@ keypoints), or predict `new_individual`. Metric: MAP@5.
 |---|---|
 | `wildlife_reid.ipynb` | The full notebook. It builds the three model versions and writes `submission_v1.csv`, `submission_v2.csv`, `submission_v3.csv` and `submission.csv` (the best by validation). |
 | `wildlife_reid.py` | The same code as a plain script (cells separated by `# %%`). |
+| `ensemble.py` | Averages several runs of the notebook (their `test_probs.pkl`) into one submission and sets the share of `new_individual` first guesses. Used from sub-21 on. |
+| `REPRODUCE.md` | Settings of every run and the exact `ensemble.py` command behind each submission from sub-21 on. |
 | `submissions/` | CSVs produced by the current notebook (v1, v2, v3). `kaggle_history/` keeps the exact file of every Kaggle submission. |
 | `previous_submissions/` | Kaggle submissions #1 to #3: each teammate adds their own code and CSV here from their own account. |
 | `results/` | `results.json` and the log of each run (validation scores, estimated share of new animals in test). |
@@ -89,6 +91,9 @@ the three models inside the final notebook.
 | `sub-18` | 2026-11-25 | Re-ranker trained with cross-view queries weighted x3 and 10 opposite-flank candidates, averaged 50/50 with the sub-15 runs at sub-15's share of new-first answers: worse | `submissions/kaggle_history/sub-18.csv` | 0.86368 |
 | `sub-19` | 2026-11-25 | The cross-view-weighted re-ranker of sub-18 alone: worse, so re-weighting the training queries does not transfer to the test set | `submissions/kaggle_history/sub-19.csv` | 0.85907 |
 | `sub-20` | 2026-11-25 | LDA weight in the blended similarity lowered from 0.7 to 0.4, and opposite-flank features and candidates computed without LDA (LDA hurts matching across flanks); two such runs (weight 2 each) averaged with the three sub-15 runs (weight 0.67 each), at sub-15's share of new-first answers | `submissions/kaggle_history/sub-20.csv` | 0.86799 |
+| `sub-21` | 2026-11-26 | Average of six runs: three of the sub-20 setup (LDA weight 0.4, opposite-flank features without LDA) and three of the same with PCA 512 and LDA shrinkage 0.2, at sub-15's share of new-first answers | `submissions/kaggle_history/sub-21.csv` | 0.87019 |
+| `sub-22` | 2026-11-26 | The three PCA 512 / shrinkage 0.2 runs of sub-21 alone: worse | `submissions/kaggle_history/sub-22.csv` | 0.86133 |
+| `sub-23` | 2026-11-26 | The three sub-20-setup runs of sub-21 alone: worse, so the gain of sub-21 comes from averaging the two settings | `submissions/kaggle_history/sub-23.csv` | 0.86618 |
 
 Lessons from sub-01 to sub-03: a random image hold-out overestimated the leaderboard score by about 0.10, and PCA whitening hurt.
 This led to the validation design described above.

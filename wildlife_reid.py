@@ -921,3 +921,115 @@ else:
         same = open(os.path.join(OUT_DIR, 'submission_v3.csv')).read() == open(ref).read()
         print('v3 identical to Kaggle submission sub-29:', same)
 print('total runtime', round(time.time() - t0), 's')
+
+# %% [markdown]
+# # Report
+#
+# ## R1. Results of the three model versions
+#
+# | Version | What it adds | Validation MAP@5 (one run, seeds 0-23) | Public leaderboard |
+# |---|---|---|---|
+# | v1 | Cosine kNN on the raw descriptor, one `new_individual` threshold per species | 0.771 | 0.78 (same method as sub-02) |
+# | v2 | Better embedding (power-norm, viewpoint projection, LDA blend 0.4), query expansion, learned re-ranker for every candidate and for "new" | 0.855 | not submitted alone |
+# | v3 | v2 + SIFT geometric matching + second stage over test images, final = average of six runs | 0.879 (one run) | **0.87080** (sub-29) |
+#
+# Validation is the test-weighted MAP@5 of the design in R3 (about 40% new animals in validation, about 30% in test, so
+# leaderboard scores are a little lower than validation scores).
+#
+# ## R2. How we got from 0.75 to 0.87080
+#
+# | Step (submission) | Change | Public LB |
+# |---|---|---|
+# | sub-01 to sub-03 | Teammates' first baselines (cosine kNN + threshold. PCA whitening dropped the score to 0.66) | 0.75 / 0.78 / 0.66 |
+# | sub-04 | First full notebook: global similarity + LDA, logistic re-ranker, SIFT inliers, neighbour propagation | 0.81924 |
+# | sub-05 | Power-norm + centering, LDA blend, query expansion over test images, gradient boosting + logistic re-ranker | 0.83468 |
+# | sub-06 | Validation re-calibrated to the test set, side-aware features and opposite-flank candidates, same-animal clustering of test images | 0.83902 |
+# | sub-07 | Leak fix (folds grouped by sighting), 24 validation splits, more re-ranker features, larger boosting | 0.84913 |
+# | sub-08 / sub-10 | Predict `new_individual` less often (logit shift on p(new)), then an average of three runs | 0.85175 / 0.85322 |
+# | sub-11 / sub-13 | Viewpoint nuisance projection (40 directions) | 0.86581 |
+# | sub-15 | Hyena threshold re-tuned | 0.86743 |
+# | sub-20 | LDA weight 0.7 -> 0.4, opposite-flank features without LDA | 0.86799 |
+# | sub-21 | Average of two descriptor settings x three runs | 0.87019 |
+# | **sub-29** | Leopard threshold re-tuned (share of new-first answers 0.386 -> 0.405) | **0.87080** |
+#
+# The full log of all 30 submissions, including the ones that did not help, is in the repository README.
+#
+# ## R3. Validation design and the leak we fixed
+#
+# * There is no validation file. A **random hold-out of training images** scored the baseline at about 0.85, but the same
+#   model scored 0.75 on Kaggle: test photos of known animals come from other encounters, not from the same photo bursts.
+# * Our split holds out **whole identities as new animals** (20% hyena / 25% leopard) and, for known animals, **one
+#   encounter** (a seed photo and its nearest photos of the same animal, 30% of its photos), of which only 55% become
+#   queries. These settings reproduced the leaderboard scores of sub-01 to sub-03 within about 0.02 and match three
+#   near-duplicate statistics of the test set. Re-weighting validation to 30% new animals predicted sub-06 at 0.838
+#   (actual 0.839).
+# * **Leak:** the re-ranker is trained out-of-fold on the validation splits. With folds formed per split, near-duplicates
+#   of a query (same sighting) sat in the training folds, the models memorised photos and validation was up to 2 points too
+#   optimistic. Grouping folds by sighting (photos of one animal linked at similarity > 0.7) fixed it (sub-07, +1.0 on the LB).
+#
+# ## R4. Matching across flanks: viewpoint projection and LDA weight
+#
+# * Left and right flanks carry different spot patterns. For known validation queries whose animal has **no gallery photo
+#   of the same flank** (about 10% of hyena and 16% of leopard known queries), top-1 accuracy was only 0.18, against 0.83
+#   for same-flank queries.
+# * **Viewpoint nuisance projection:** for each gallery animal we take its mean descriptor per viewpoint group and remove
+#   the 40 strongest directions of these within-animal differences from every descriptor. Other-flank top-1 rose
+#   0.18 -> 0.22 (top-12 recall 0.51 -> 0.58), same-flank stayed at 0.83. On the leaderboard this gave +1.26 (sub-10 -> sub-11),
+#   much more than the +0.3 on validation.
+# * **LDA hurts other-flank matching:** with only the opposite flank in the gallery, top-1 was 0.577 without LDA and
+#   0.511 with the LDA blend at 0.7 (hyenas, leopards 0.623 vs 0.590). LDA weight 0.4 keeps same-flank accuracy (0.833)
+#   and raises other-flank top-1 to 0.248. Opposite-flank features and candidates are now computed without LDA. Paired
+#   validation (same splits) against the old setting: leopard +0.46 / +0.40 / +0.39, hyena +0.03 / +0.19 / +0.26 over
+#   three sets of splits.
+#
+# ## R5. When to answer `new_individual` first
+#
+# The re-ranker is trained where about 40% of queries are new, so on the test set it predicts new too often. EM prior
+# correction helps but is not enough, so the share of test images answered `new_individual` first was tuned per species on
+# the leaderboard:
+#
+# | Species | Share of new-first answers -> public LB |
+# |---|---|
+# | Hyena | 0.437 -> 0.86359, 0.407 -> 0.86581, **0.380 -> 0.86743**, 0.353 -> 0.86632 |
+# | Leopard | 0.339 -> 0.86057, 0.386 -> 0.87019, **0.405 -> 0.87080**, 0.424 -> 0.86817 |
+#
+# ## R6. Averaging runs and settings
+#
+# * Three runs on independent validation splits instead of one: +0.15 (sub-08 -> sub-10).
+# * Two descriptor settings (PCA 384 / automatic shrinkage and PCA 512 / shrinkage 0.2), three runs each: either setting
+#   alone scored 0.86618 / 0.86133, their average 0.87019. Averaging the out-of-fold validation predictions of runs on the
+#   same splits showed the same effect (0.8644 / 0.8654 alone, 0.8690 together).
+# * Adding more settings (PCA 768, LDA 0.3 with 60 directions, power 0.4, a LightGBM re-ranker) raised validation only
+#   slightly (0.8707) and did not beat sub-21 on the public set (sub-26 to sub-28, within public-set noise).
+#
+# ## R7. Error analysis of the final model
+#
+# Validation, averaged model, 30% new animals:
+# * About three quarters of the lost score comes from **known animals answered `new_individual` first**: 13% of known
+#   hyena and 21% of known leopard queries. For these the true animal is the top known candidate in only 39% (hyena) /
+#   31% (leopard) of cases and outside the top 5 in 32% / 48%: the evidence for the animal is weak, not just mis-weighted.
+# * They are over-represented among leopard **front, back and unknown viewpoints** (front: 17.7% of these errors vs 10.3% of
+#   all known leopard queries) and among photos with **no sibling photo in the test set** (alone in their test cluster:
+#   58% / 68% vs 41% / 31% overall).
+# * A wrong animal ranked first is rare (about 3.5% of known queries). New animals are answered well (about 92% get
+#   `new_individual` first).
+#
+# ## R8. Limitations
+#
+# * Animals photographed only on the other flank, or only from the front or back, remain hard: the descriptor carries
+#   little shared identity information across flanks and SIFT cannot match different flanks.
+# * The new-animal threshold was tuned on the public 30% of the test set, so the private score may differ slightly.
+# * Differences of about 0.002 on the public leaderboard are within noise (about 837 images), so close candidates could not
+#   be ranked reliably there.
+# * Training all six runs takes about 4-9 hours on CPU, so the notebook keeps the trained runs' outputs in
+#   `artifacts/` and rebuilds the final files in under a minute.
+#
+# ## R9. Individual contributions
+#
+# Record from the repository (commits) and Kaggle (who uploaded each submission):
+#
+# | Member | GitHub commits | Kaggle submissions uploaded | What those submissions covered |
+# |---|---|---|---|
+# | Gerick Razdan | 7 | sub-04, sub-05, sub-06, sub-10, sub-11, sub-12, sub-20, sub-21, sub-22, sub-23 | First full notebook (v1 to v3), query expansion and boosted re-ranker, test-calibrated validation and side-aware features, averaging three runs, viewpoint projection, LDA weight 0.4 with opposite-flank features without LDA, averaging two descriptor settings and each setting alone, final notebook with saved run outputs |
+# | Arnav Gupta | 8 | sub-01, sub-02, sub-03, sub-13, sub-14, sub-15, sub-24, sub-25, sub-29, sub-30 | First baselines (cosine kNN, PCA whitening), three viewpoint-projection runs averaged and hyena threshold tuning, adding the older LDA-0.7 runs to the average, leopard threshold tuning (best submission sub-29) |
+# | Varenyam Singh | 6 | sub-07, sub-08, sub-09, sub-16, sub-17, sub-18, sub-19, sub-26, sub-27, sub-28 | Leak fix with sighting-grouped folds and larger re-ranker, new-animal threshold probes, hyena threshold overshoot test, 80-direction projection, cross-view weighted re-ranker, averages of four to six descriptor settings and hyena cluster pooling |

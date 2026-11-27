@@ -1,5 +1,6 @@
 *.npy
 *.npz
+!artifacts/*.npz
 *.zip
 data/
 __pycache__/

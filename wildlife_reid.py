@@ -21,7 +21,7 @@
 #
 # **Two modes.**
 # * `TRAIN = False` (default, a few minutes): computes v1, then builds v2 and v3 from the six saved run artifacts
-#   (`artifacts/<run>_test_probs.pkl`, the test probabilities each trained run produced).
+#   (`artifacts/<run>_test_probs.npz`, the test probabilities each trained run produced).
 # * `TRAIN = True` (40-90 minutes per run): trains one run (`RUN_NAME`, e.g. `B24`) from scratch and saves its artifact to
 #   the output folder. Training all six runs and then running with `TRAIN = False` reproduces the final files.
 
@@ -764,6 +764,28 @@ def write_sub(rows, name):
     return sub
 
 SUBS, PRIORS, TESTP = {}, {}, {}
+
+def save_artifact(testp, path):
+    """Run artifact as a plain .npz (readable with any numpy / pandas version): per version and species the candidate
+    identities, test-image clusters and probabilities."""
+    arrays = {}
+    for (ver, sp), d in testp.items():
+        for f, x in d.items():
+            if x is None: continue
+            x = np.asarray(x)
+            arrays[f'{ver}__{sp}__{f}'] = x.astype(str) if x.dtype == object else x
+    np.savez_compressed(path, **arrays)
+
+def read_artifact(path):
+    if os.path.isdir(path):   # Kaggle unpacks .npz files of uploaded datasets into folders of .npy files
+        items = {f[:-4]: np.load(os.path.join(path, f), allow_pickle=False) for f in os.listdir(path) if f.endswith('.npy')}
+    else:
+        z = np.load(path, allow_pickle=False); items = {k: z[k] for k in z.files}
+    out = {}
+    for key, x in items.items():
+        ver, sp, f = key.split('__')
+        out.setdefault((ver, sp), {'lab': None})[f] = x.astype(object) if x.dtype.kind == 'U' else x
+    return out
 # v1
 rows = []
 for sp in ['hyena', 'leopard']:
@@ -795,15 +817,16 @@ if TRAIN:
             PRIORS[(ver, sp)] = (pv, pi)
             p_id, p_new = predict_models(Rt, mi, mn, prior_shift=shift)
             # artifact: everything the final averaging needs (candidate identities, test-image clusters, probabilities)
-            TESTP[(ver, sp)] = dict(names=Rt['names'], top=Rt['top'], lab=Rt.get('lab'), p_id=p_id, p_raw=p_raw, ids=test['id'][mt].values)
+            TESTP[(ver, sp)] = dict(names=np.asarray(Rt['names'], object), top=Rt['top'], lab=Rt.get('lab'), p_id=p_id, p_raw=p_raw,
+                                ids=np.asarray(test['id'][mt], object))
             print(f'{ver} {sp}: new share in validation {pv:.3f}, estimated in test {pi:.3f}')
             ranked = rank_labels(*pool(Rt, p_id, p_new, POOL[sp])) if ver == 'v3' else rank_labels(Rt, p_id, p_new)
             for i, p in zip(test['id'][mt], ranked):
                 rows.append((i, ' '.join(p)))
         SUBS[ver] = write_sub(rows, f'{RUN_NAME}_submission_{ver}.csv')   # this run alone
 
-    pickle.dump(TESTP, open(os.path.join(OUT_DIR, f'{RUN_NAME}_test_probs.pkl'), 'wb'))   # the run's artifact
-    print(f'wrote {RUN_NAME}_test_probs.pkl (seed offset', SEED_OFFSET, '| LDA_BLEND', LDA_BLEND, '| PCA_DIM', PCA_DIM, '| LDA_SHRINK', LDA_SHRINK, ')')
+    save_artifact(TESTP, os.path.join(OUT_DIR, f'{RUN_NAME}_test_probs.npz'))   # the run's artifact
+    print(f'wrote {RUN_NAME}_test_probs.npz (seed offset', SEED_OFFSET, '| LDA_BLEND', LDA_BLEND, '| PCA_DIM', PCA_DIM, '| LDA_SHRINK', LDA_SHRINK, ')')
 
     json.dump({'val': {f'{k[0]}_{k[1]}': v for k, v in results.items()},
                'priors': {f'{k[0]}_{k[1]}': v for k, v in PRIORS.items()},
@@ -836,7 +859,7 @@ if TRAIN:
 
 # %% [markdown]
 # ## 10. Final v2 and v3: average of the six runs
-# Each run's artifact (`<run>_test_probs.pkl`) holds, per version and species, the candidate identities, the
+# Each run's artifact (`<run>_test_probs.npz`) holds, per version and species, the candidate identities, the
 # test-image clusters (v3) and the probabilities that the trained run produced for the test set. The final models
 # average the six runs: identity probabilities on the full identity matrix, p(new) on the logit scale. For v3 each test
 # image is then blended with its test-image cluster (pooling weight 0.5 for leopards, none for hyenas), and p(new) is
@@ -848,11 +871,11 @@ import pickle
 POOL_FINAL = {'hyena': float(os.environ.get('POOL_HYENA', 1.0)), 'leopard': 0.5}
 
 def load_artifact(run):
-    name = f'{run}_test_probs.pkl'
+    name = f'{run}_test_probs.npz'
     if os.path.exists(os.path.join(OUT_DIR, name)):          # trained in this session
-        return pickle.load(open(os.path.join(OUT_DIR, name), 'rb'))
+        return read_artifact(os.path.join(OUT_DIR, name))
     path = find(name, required=False)                        # artifacts/ folder of the repo or an attached Kaggle dataset
-    return pickle.load(open(path, 'rb')) if path else None
+    return read_artifact(path) if path else None
 
 def final_ranking(d, P, L, sp, ver, shift):
     alpha = POOL_FINAL[sp] if ver == 'v3' else 1.0

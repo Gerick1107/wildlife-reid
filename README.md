@@ -12,7 +12,7 @@ keypoints), or predict `new_individual`. Metric: MAP@5.
 |---|---|
 | `wildlife_reid.ipynb` | The full notebook. It writes the CSVs of the three model versions (`submission_v1.csv`, `submission_v2.csv`, `submission_v3.csv`) and `submission.csv` (= v3, our best Kaggle submission sub-29). |
 | `wildlife_reid.py` | The same code as a plain script (cells separated by `# %%`). |
-| `artifacts/` | The saved output of each of the six trained runs behind the final v2 / v3 (`<run>_test_probs.pkl`: candidate identities, test-image clusters and test probabilities). |
+| `artifacts/` | The saved output of each of the six trained runs behind the final v2 / v3 (`<run>_test_probs.npz`: candidate identities, test-image clusters and test probabilities). |
 | `submissions/` | CSVs produced by the notebook. `kaggle_history/` keeps the exact file of every Kaggle submission. |
 | `previous_submissions/` | Kaggle submissions #1 to #3: each teammate adds their own code and CSV here from their own account. |
 | `results/` | `results.json` and the log of each run (validation scores, estimated share of new animals in test). |
@@ -24,7 +24,7 @@ The notebook has two modes (cell 2):
 * **`TRAIN = False` (default, under a minute):** computes v1 and builds the final v2 and v3 from the six saved run
   artifacts in `artifacts/`. `submission_v3.csv` is identical to Kaggle submission sub-29.
 * **`TRAIN = True`:** trains one run from scratch (`RUN_NAME` = `A0`, `A24`, `A48`, `B0`, `B24` or `B48`; letter = setting,
-  number = validation seed offset) and saves its artifact `<run>_test_probs.pkl` to the output folder. About 40-90
+  number = validation seed offset) and saves its artifact `<run>_test_probs.npz` to the output folder. About 40-90
   minutes per run on CPU. Training all six runs and then running with `TRAIN = False` reproduces the final files.
 
 Settings can also be given as environment variables (`TRAIN=1 RUN_NAME=B24 ...`).
